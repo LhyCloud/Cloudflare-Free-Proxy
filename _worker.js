@@ -43,7 +43,7 @@ import { connect } from 'cloudflare:sockets';
 // 面板标题：浏览器标签页 + 页面大标题（下载页会带上前缀）；纯展示，改这里就能整套换名
 const PANEL_TITLE = 'Cloudflare免费代理';
 
-const PAGE_VERSION = 'v1.2.0';
+const PAGE_VERSION = 'v1.1.0';
 
 // 面板 / 订阅路径里的密码：只有 /<PASSWORD>/... 能访问
 const PASSWORD = 'cfnode2026';
