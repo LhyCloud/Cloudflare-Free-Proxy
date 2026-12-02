@@ -7,7 +7,7 @@
  *   2. 按「带宽大 + 延迟低」综合评分，每个地区只保留评分最高的 PER_REGION 个节点。
  *   3. 生成两份 Clash 订阅：
  *        /<密码>/trojan  →  Trojan（CFW / Verge 老内核都支持）
- *        /<密码>/cv   →  Clash Verge / Mihomo（VLESS + WS + TLS）
+ *        /<密码>/vless   →  Clash Verge / Mihomo（VLESS + WS + TLS）
  *   4. 同一个 Worker 同时是代理服务端，VLESS / Trojan 共用 UUID，路径 /?ed=2560；
  *      路径加 &via=1 的节点为「全流量中转」节点（所有目标都走代理池）。
  *   5. 订阅响应带 subscription-userinfo：已用 114 T / 总量 514 T，到期 = 当前时间 + 1 天
@@ -15,13 +15,10 @@
  *
  * 路由
  *   /<密码>/          面板（打开 Clash 导入 / 复制订阅链接）
- *   /<密码>/cfw       Clash for Windows 订阅（YAML）
- *   /<密码>/cv        Clash Verge 订阅（YAML）
  *   其它路径一律 404，不暴露面板。
  *
  * 部署（Cloudflare Pages · 高级模式）
- *   把本文件命名为 _worker.js 放在 Pages 项目根目录（构建输出根目录）即可，
- *   不需要打包，也不需要 functions 目录。
+ *   把本文件命名为 _worker.js 放在 Pages 项目根目录（构建输出根目录）即可
  *
  * 兼容性（踩过的坑，别改回去）
  *   · 不使用 new ReadableStream({...}) / new WritableStream(...) / new TransformStream(...)，
@@ -31,7 +28,7 @@
  *     否则新兼容日期下 message 事件给的是 Blob，会被当成空数据 → 握手成功但一个字节都不通。
  *   · 因此本文件在 Pages（任意兼容日期）和 Workers 上都能直接用。
  *
- * 只需要改下面「配置」区：PASSWORD（密码）、UUID（节点密钥）、NODE_SOURCES（url.txt 项目）。
+ * 只需要改下面「配置」区：PASSWORD（密码）、UUID（节点密钥）。
  */
 
 import { connect } from 'cloudflare:sockets';
@@ -40,10 +37,8 @@ import { connect } from 'cloudflare:sockets';
  * 用户配置（部署时建议修改，避免被盗用）
  * ========================================================================== */
  
-// 面板标题：浏览器标签页 + 页面大标题（下载页会带上前缀）；纯展示，改这里就能整套换名
-const PANEL_TITLE = 'Cloudflare免费代理';
-
-const PAGE_VERSION = 'v1.1.0';
+// 自动组健康检查间隔（秒）：600 = 10 分钟。改小会成倍消耗 Pages 的请求额度
+const HEALTH_INTERVAL = 600;
 
 // 面板 / 订阅路径里的密码：只有 /<PASSWORD>/... 能访问
 const PASSWORD = 'cfnode2026';
@@ -51,17 +46,29 @@ const PASSWORD = 'cfnode2026';
 // VLESS / Trojan 共用的 UUID（可在 Pages 环境变量里用 uuid 覆盖）
 const UUID = 'e921a2ec-2c5c-4987-a303-35984326d3d7';
 
-// Trojan 口令（与 VLESS 共用同一批优选 IP，只是协议不同）
+// Trojan 口令
 const TROJAN_PASSWORD = 'cfnode-trojan-2026';
+
+/* ==========================================================================
+ * 面板设置
+ * ========================================================================== */
 
 // 每个地区保留几个节点
 const PER_REGION = 2;
-
 // 生成的配置最多包含多少个节点
 const MAX_NODES = 160;
 
+// 面板标题
+const PANEL_TITLE = 'Cloudflare免费代理';
+// 面板版本
+const PAGE_VERSION = 'v1.1.1';
+
+// 伪装nginx的版本号：只影响 404 / 405 的页脚与 server 头
+const NGINX_VERSION = '1.30.8';
+const NGINX_SERVER = 'nginx/' + NGINX_VERSION;
+
 /* ==========================================================================
- * 代理配置
+ * 代理配置（部署时无需修改）
  * ========================================================================== */
 
 // 节点数据源 = url.txt 里的项目地址（支持 GitHub 仓库、raw 地址、或任意 CSV/TXT 地址）
@@ -264,15 +271,32 @@ const WS_READY_STATE_OPEN = 1;
 
 // 与 nginx 默认 404 页完全一致（含 CRLF 与结尾换行），避免任何视觉/文本差异
 const NGINX_404_HTML =
-  '<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx/1.30.8</center>\r\n</body>\r\n</html>\r\n';
+  '<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n<center><h1>404 Not Found</h1></center>\r\n<hr><center>' + NGINX_SERVER + '</center>\r\n</body>\r\n</html>\r\n';
 const NGINX_404_BYTES = new TextEncoder().encode(NGINX_404_HTML);
+
+// 与 nginx 默认 405 页一致：GET/HEAD/POST 之外的方法，nginx 在查文件之前就返回它
+const NGINX_405_HTML =
+  '<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>' + NGINX_SERVER + '</center>\r\n</body>\r\n</html>\r\n';
+const NGINX_405_BYTES = new TextEncoder().encode(NGINX_405_HTML);
+
+function nginx405() {
+  return new Response(NGINX_405_BYTES, {
+    status: 405,
+    headers: {
+      server: NGINX_SERVER,
+      'content-type': 'text/html',
+      'content-length': String(NGINX_405_BYTES.length),
+      'cf-cache-status': 'DYNAMIC',
+    },
+  });
+}
 
 function nginx404() {
   return new Response(NGINX_404_BYTES, {
     status: 404,
     headers: {
       // 尽量对齐「nginx 经 Cloudflare 代理」时客户端看到的响应头
-      server: 'nginx/1.30.8',
+      server: NGINX_SERVER,
       'content-type': 'text/html',
       'content-length': String(NGINX_404_BYTES.length),
       'cf-cache-status': 'DYNAMIC',
@@ -415,6 +439,10 @@ export default {
       return nginx404();
     }
 
+    // nginx 语义：GET/HEAD/POST 之外的方法，在查文件之前就 405；不存在的路径也一样。
+    // 只有走到「什么都没匹配上」时才判，已有路由（面板、订阅、图标、ws）行为保持不变。
+    const method = request.method;
+    if (method !== 'GET' && method !== 'HEAD' && method !== 'POST') return nginx405();
     return nginx404();
   },
 };
@@ -3357,7 +3385,9 @@ function yamlProxy(node, kind, fingerprint = false) {
 
 
 
-function yamlGroups(nodes, meta = false) {
+function yamlGroups(nodes, meta = false, lazy = null) {
+  // lazy 是 mihomo 独有字段：不选这个组就不发健康检查。老内核（CFW）没有这个能力，默认不发
+  const wantLazy = lazy === null ? meta : lazy;
   const pick = (group) => nodes.filter((node) => node.group === group);
   const build = (name, list, extra = []) => {
     if (!list.length) return null;
@@ -3365,8 +3395,11 @@ function yamlGroups(nodes, meta = false) {
       '- name: ' + name,
       '  type: url-test',
       '  url: http://www.gstatic.com/generate_204',
-      '  interval: 300',
+      '  interval: ' + String(HEALTH_INTERVAL),
       '  tolerance: 50',
+      // lazy 只有 mihomo 系内核认（Clash Verge / FlClash / Stash）：不选这个组就不测；
+      // 老 Clash（Clash for Windows / ClashX）不认这个字段，所以干脆不给它发，避免解析差异
+      ...(wantLazy ? ['  lazy: true'] : []),
       '  proxies:',
       ...list.map((node) => '    - ' + quoteYaml(node.name)),
     ].join('\n');
@@ -3467,7 +3500,7 @@ function yamlDocument(context, kind, meta = false) {
     ...(directProxy ? [directProxy] : []),
     nodes.map((node) => yamlProxy(node, kind, useMeta)).join('\n\n'),
     '',
-    yamlGroups(nodes, useMeta),
+    yamlGroups(nodes, useMeta, context.lazy === undefined ? null : context.lazy),
     '',
   ], rules).join('\n') + '\n';
 }
@@ -3481,6 +3514,8 @@ async function handleSubscription(request, kind, mode = 'relay', ctx = null) {
   const meta = url.searchParams.has('meta')
     ? url.searchParams.get('meta') !== '0'
     : /mihomo|clash[-_ ]?verge|clash[-_. ]?meta|clashx|stash|flclash|meta/i.test(ua);
+  // lazy：mihomo 系默认开（不选中的组不测），老内核不发；?lazy=1 / ?lazy=0 可强制
+  context.lazy = url.searchParams.has('lazy') ? url.searchParams.get('lazy') !== '0' : null;
   const body = yamlDocument(context, kind, meta);
   return new Response(body, {
     status: 200,
@@ -3837,6 +3872,7 @@ async function handleSelftest(request) {
 }
 /* ---------------- 面板：侧栏 + 四个页面（下载页沿用旧版样式） ---------------- */
 const REPO_SLUG = 'LhyCloud/Cloudflare-Free-Proxy';
+const REPO_NAME = REPO_SLUG.split('/').pop();
 const REPO_URL = 'https://github.com/' + REPO_SLUG;
 const PANEL_BASE = '/' + PASSWORD;
 
@@ -3920,6 +3956,8 @@ section h2{margin-top:0}
 .meta{display:flex;align-items:baseline;gap:10px;min-width:0;flex-wrap:wrap}
 .name{font-weight:560}
 .tag{color:var(--dim);font-size:12.5px}
+.pills{display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap}
+.pill{display:inline-block;padding:1px 8px;border:1px solid var(--line);border-radius:999px;background:var(--fill);color:var(--dim);font-size:12px;line-height:18px;white-space:nowrap}
 .val{grid-column:1/-1;color:var(--dim);font-size:13px;word-break:break-all}
 .kv{display:flex;justify-content:space-between;gap:14px;padding:9px 0;border-top:1px solid var(--line);font-size:13.5px;flex-wrap:wrap}
 .kv:first-child{border-top:0}
@@ -3938,6 +3976,9 @@ section h2{margin-top:0}
 .badge{font-size:12px;padding:1px 8px;border-radius:999px;border:1px solid var(--line);color:var(--dim);flex:none}
 .badge.off{color:#b42318;border-color:#e8b4af}
 @media (prefers-color-scheme:dark){.badge.off{color:#ff9b90;border-color:#5b2a26}}
+.chkrow{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.chkmeta{font-size:13px;color:var(--dim);word-break:break-word}
+.chkmeta a{text-decoration:underline}
 .out{margin-top:10px;font-size:13px;color:var(--dim);word-break:break-word}
 pre.out{white-space:pre-wrap;font-family:var(--mono);font-size:12.5px;color:var(--fg);background:var(--fill);border-radius:8px;padding:10px;margin:10px 0 0}
 @media (max-width:720px){
@@ -4002,9 +4043,21 @@ const PANEL_COPY_JS = `
   document.addEventListener('click', function(event){
     var btn = event.target.closest('[data-copy]');
     if (!btn) return;
+    if (btn.dataset.busy === '1') return;
     var value = btn.getAttribute('data-copy') || '';
     var before = btn.textContent;
-    function done(ok){ btn.textContent = ok ? '已复制' : '复制失败'; setTimeout(function(){ btn.textContent = before; }, 1400); }
+    // 先把宽度锁死在原值：换成「已复制 / 复制失败」这种短文案时按钮不会缩一下
+    var width = btn.offsetWidth;
+    function done(ok){
+      btn.dataset.busy = '1';
+      btn.style.minWidth = width + 'px';
+      btn.textContent = ok ? '已复制' : '复制失败';
+      setTimeout(function(){
+        btn.textContent = before;
+        btn.style.minWidth = '';
+        delete btn.dataset.busy;
+      }, 1400);
+    }
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(value).then(function(){ done(true); }).catch(function(){ done(false); });
       return;
@@ -4091,9 +4144,11 @@ function homeBody(context) {
   const vless = origin + PANEL_BASE + '/vless';
   const trojan = origin + PANEL_BASE + '/trojan';
 
-  const subRow = (label, url, tag) =>
+  const subRow = (label, url, tags) =>
     '<div class="row">' +
-      '<div class="meta"><span class="name">' + label + '</span><span class="tag">' + tag + '</span></div>' +
+      '<div class="meta"><span class="name">' + label + '</span>' +
+        '<span class="pills">' + tags.map((t) => '<span class="pill">' + t + '</span>').join('') + '</span>' +
+      '</div>' +
       '<div class="act">' +
         '<a class="btn solid" href="clash://install-config?url=' + encodeURIComponent(url) + '">导入Clash</a>' +
         '<button class="btn" type="button" data-copy="' + escapeHtml(url) + '">复制订阅链接</button>' +
@@ -4106,8 +4161,8 @@ function homeBody(context) {
       panelTraceRow('http', 'HTTP') + panelTraceRow('tls', 'TLS') + panelTraceRow('warp', 'WARP') +
     '</div></section>' +
     '<section><h2>订阅</h2>' +
-      subRow('Trojan', trojan, 'Clash for Windows/Clash Verge/FlClash') +
-      subRow('VLESS', vless, 'Clash Verge/FlClash') +
+      subRow('Trojan', trojan, ['Clash for Windows', 'Clash Verge', 'FlClash']) +
+      subRow('VLESS', vless, ['Clash Verge', 'FlClash']) +
     '</section>' +
     '<section><h2>站点</h2>' +
       '<div class="kv"><span class="k">节点数</span><span class="v">' + String((context.nodes || []).length) + '</span></div>' +
@@ -4163,32 +4218,38 @@ function downloadBody(request) {
 
 function githubBody() {
   return '<section><h2>仓库</h2>' +
-      '<div class="kv"><span class="k">GitHub</span><span class="v"><a href="' + REPO_URL + '" target="_blank" rel="noreferrer">' + REPO_SLUG + '</a></span></div>' +
+      '<div class="kv"><span class="k">GitHub</span><span class="v"><a href="' + REPO_URL + '" target="_blank" rel="noreferrer">' + REPO_NAME + '</a></span></div>' +
       '<div class="kv"><span class="k">当前版本</span><span class="v">' + escapeHtml(PAGE_VERSION) + '</span></div>' +
     '</section>' +
     '<section><h2>更新</h2>' +
-      '<div class="act"><button class="btn solid" id="chk" type="button">检查更新</button></div>' +
-      '<div class="out" id="chkOut"></div>' +
+      '<div class="chkrow">' +
+        '<button class="btn solid" id="chk" type="button">检查更新</button>' +
+        '<span class="chkmeta" id="chkMeta"></span>' +
+      '</div>' +
+      '<div id="chkOut"></div>' +
     '</section>';
 }
 
 const PANEL_GITHUB_JS = `
 (function(){
-  var btn=document.getElementById('chk'),out=document.getElementById('chkOut'),cur='${PAGE_VERSION}';
+  var btn=document.getElementById('chk'),meta=document.getElementById('chkMeta'),out=document.getElementById('chkOut'),cur='${PAGE_VERSION}';
   btn.addEventListener('click',function(){
-    btn.disabled=true;out.textContent='读取中…';
+    btn.disabled=true;meta.textContent='读取中…';out.textContent='';
     fetch('https://api.github.com/repos/${REPO_SLUG}/releases/latest',{headers:{Accept:'application/vnd.github+json'}})
       .then(function(r){ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); })
       .then(function(data){
         var tag=data.tag_name||'',name=data.name||'';
         var body=(data.body||'').trim();
+        meta.textContent='最新 '+tag+(name?' · '+name:'')+(tag===cur?'（已是最新）':'')+(data.published_at?' · '+data.published_at.slice(0,10):'');
+        var link=data.html_url||('${REPO_URL}/releases/tag/'+tag);
+        var a=document.createElement('a');
+        a.href=link;a.target='_blank';a.rel='noreferrer';a.textContent='发布页';
+        meta.appendChild(document.createTextNode(' · '));
+        meta.appendChild(a);
         out.textContent='';
-        var head=document.createElement('div');
-        head.textContent='最新 '+tag+(name?' · '+name:'')+(tag===cur?'（已是最新）':'')+(data.published_at?' · '+data.published_at.slice(0,10):'');
-        out.appendChild(head);
         if(body){var pre=document.createElement('pre');pre.className='out';pre.textContent=body;out.appendChild(pre);}
       })
-      .catch(function(err){ out.textContent='读取失败：'+err.message; })
+      .catch(function(err){ meta.textContent='读取失败：'+err.message; })
       .then(function(){ btn.disabled=false; });
   });
 })();
