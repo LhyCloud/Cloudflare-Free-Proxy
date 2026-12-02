@@ -61,11 +61,32 @@ const MAX_NODES = 160;
 // 面板标题
 const PANEL_TITLE = 'Cloudflare免费代理';
 // 面板版本
-const PAGE_VERSION = 'v1.1.1';
+const PAGE_VERSION = 'v1.2.0';
 
 // 伪装nginx的版本号：只影响 404 / 405 的页脚与 server 头
 const NGINX_VERSION = '1.30.8';
 const NGINX_SERVER = 'nginx/' + NGINX_VERSION;
+
+// KV 统计开关：默认关闭（关闭时完全不读写 KV，不统计流量）
+// 开启后必须给项目绑定一个变量名为 STATS 的 KV 命名空间，否则面板会提示未绑定、订阅与代理直接拒绝服务
+const KV_ENABLED = false;
+/* ====================
+ * KV配置
+ * ==================== */
+// KV 绑定的变量名
+const STATS_BINDING = 'STATS';
+// 每日请求额度（Pages Functions 免费版 10 万/天，UTC 日切），用于流量页的进度条
+const STATS_QUOTA = 100000;
+// 本地累计满这么多次请求就写一次 KV（默认 1000；KV 免费额度每天只有 1000 次写）
+const STATS_FLUSH_REQ = 1000;
+// 或者距上次写入满这么久也写一次（默认 30 分钟，有数据才写，闲置永远不写）
+const STATS_FLUSH_MS = 30 * 60 * 1000;
+// 累计流量到这么多字节也可以触发一次写入（默认 16MB），避免小连接一直攒到 30 分钟
+const STATS_FLUSH_BYTES = 16 * 1024 * 1024;
+// 不是按次数触发时，同一个 isolate 两次写之间至少隔这么久（默认 10 分钟）
+const STATS_MIN_GAP = 10 * 60 * 1000;
+// 同一个 isolate 每个 UTC 日最多写几次（KV 免费额度 1000 次/天，这里留足余量）
+const STATS_MAX_WRITES = 24;
 
 /* ==========================================================================
  * 代理配置（部署时无需修改）
@@ -155,6 +176,7 @@ const pureDead = new Map();
 const pureOk = new Map();   // 上次连通的时间，用来「优先复用刚才能用的那条」
 let pureProbing = false;
 let runtimeCtx = null;   // 有些路由拿不到 ctx，这里存一份给后台任务用
+let runtimeEnv = null;
 const pureDebug = { tried: 0, noConnect: 0, tlsFail: 0, ipv6: 0, httpFail: 0, ok: 0, lastHead: '', lastError: '' };
 const RELAY_ALT_TTL = 30 * 60 * 1000;
 const relayAltCache = new Map();
@@ -321,6 +343,10 @@ export default {
    */
   async fetch(request, env, ctx) {
     runtimeCtx = ctx || null;
+    runtimeEnv = env || null;
+    // 每次请求记一次；落盘按「满 300 次」或「满 30 分钟」触发，闲置不写
+    statsAddReq();
+    if (KV_ENABLED && ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(statsFlush(env).catch(() => {}));
     userID = (env && (env.uuid || env.UUID)) || UUID;
     // 控制台环境变量可配自己的中转（逗号分隔，如 1.2.3.4:443），优先于公共池
     if (env && env.proxyip) {
@@ -345,16 +371,26 @@ export default {
       return Response.redirect('https://' + url.host + url.pathname + url.search, 301);
     }
 
+    // KV 开关打开但没绑定命名空间：订阅与代理直接拒绝（面板仍可打开，方便排错）
+    if (statsBlocked(env) && (upgrade === 'websocket' ||
+      pathname === base + '/trojan' || pathname === base + '/vless' || pathname === base + '/cv' || pathname === base + '/cfw')) {
+      return new Response('KV 已开启但未绑定，服务已停止：请给项目绑定名为 ' + STATS_BINDING + ' 的 KV 命名空间\r\n', {
+        status: 503,
+        headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+      });
+    }
+
     // 面板：全部挂在 /<密码>/ 下面，只靠路径保护（没有登录）。测试连通性页已下线
     if (pathname === base) return Response.redirect(url.origin + base + '/', 302);
     const pageKey = pathname === base + '/' || pathname === base + '/index.html' ? 'home'
       : pathname === base + '/proxy' ? 'proxy'
+        : pathname === base + '/traffic' ? 'traffic'
         : pathname === base + '/download' ? 'download'
           : pathname === base + '/settings' ? 'settings'
             : pathname === base + '/github' ? 'github' : '';
     if (pageKey) {
-      if (pageKey === 'download' || pageKey === 'github' || pageKey === 'settings') {
-        return await renderAdminPage(request, pageKey, { hostName: url.host, nodes: [], expectedNames: [] });
+      if (pageKey === 'download' || pageKey === 'github' || pageKey === 'settings' || pageKey === 'traffic') {
+        return await renderAdminPage(request, pageKey, { hostName: url.host, nodes: [], expectedNames: [] }, env);
       }
       let pageContext = null;
       try {
@@ -362,7 +398,7 @@ export default {
       } catch (error) {
         pageContext = { hostName: url.host, nodes: [], regions: [], total: 0, unique: 0, fetchedAt: Date.now(), expireAt: 0, sourceUrl: NODE_SOURCES[0], stale: true, expectedNames: [] };
       }
-      return await renderAdminPage(request, pageKey, pageContext);
+      return await renderAdminPage(request, pageKey, pageContext, env);
     }
 
     // 代理流量：VLESS / Trojan 都走同一条 WebSocket，只有秘密路径接受升级
@@ -379,9 +415,9 @@ export default {
       if (pathname === base + '/icon.svg') {
         return new Response(FAVICON_SVG, { headers: { 'content-type': 'image/svg+xml; charset=utf-8', 'cache-control': 'public, max-age=86400' } });
       }
-      if (pathname === base + '/cfw') return await handleSubscription(request, 'trojan', 'relay', ctx); // 老链接兼容
-      if (pathname === base + '/vless' || pathname === base + '/cv') return await handleSubscription(request, 'vless', 'relay', ctx);
-      if (pathname === base + '/trojan') return await handleSubscription(request, 'trojan', 'relay', ctx);
+      if (pathname === base + '/cfw') return await handleSubscription(request, 'trojan', 'relay', ctx, env); // 老链接兼容
+      if (pathname === base + '/vless' || pathname === base + '/cv') return await handleSubscription(request, 'vless', 'relay', ctx, env);
+      if (pathname === base + '/trojan') return await handleSubscription(request, 'trojan', 'relay', ctx, env);
       if (pathname === base + '/dl') return await handleDownloadProxy(url);
       if (pathname === base + '/download/flclash') return await handleDownloadPage(request, 'flclash');
       if (pathname === base + '/download/meta') return await handleDownloadPage(request, 'meta');
@@ -2061,6 +2097,7 @@ function createVlessSession(serverWS, forceRelay = false, pinnedProxy = '', rela
     if (!remoteSocket) return false;
     const writer = remoteSocket.writable.getWriter();
     try {
+      statsAddUp(bytes.byteLength || bytes.length || 0);
       await withTimeout(writer.write(bytes), 8000, '数据转发');
       writer.releaseLock();
       return true;
@@ -2269,7 +2306,7 @@ function createVlessSession(serverWS, forceRelay = false, pinnedProxy = '', rela
 
 async function pipeRemoteRaw(remoteSocket, ws) {
   const seededRaw = remoteSocket.__first;
-  if (seededRaw) { delete remoteSocket.__first; try { ws.send(seededRaw); } catch (error) {} }
+  if (seededRaw) { delete remoteSocket.__first; try { ws.send(seededRaw); statsAddDown(seededRaw.byteLength); } catch (error) {} }
   const reader = remoteSocket.readable.getReader();
   try {
     while (true) {
@@ -2277,7 +2314,7 @@ async function pipeRemoteRaw(remoteSocket, ws) {
       if (done) break;
       if (ws.readyState !== WS_READY_STATE_OPEN) break;
       const chunk = toBytes(value);
-      if (chunk.length) ws.send(chunk);
+      if (chunk.length) { statsAddDown(chunk.length); ws.send(chunk); }
     }
     if (ws.readyState === WS_READY_STATE_OPEN) ws.close(1000, '正常关闭');
   } catch (error) {
@@ -2285,6 +2322,7 @@ async function pipeRemoteRaw(remoteSocket, ws) {
     closeSocket(remoteSocket);
   } finally {
     try { reader.releaseLock(); } catch (error) {}
+    statsKick();
   }
 }
 
@@ -2321,6 +2359,7 @@ function createTrojanSession(serverWS, forceRelay = false, pinnedProxy = '', rel
     }
     if (remote) {
       const writer = remote.writable.getWriter();
+      statsAddUp(chunk.length);
       await withTimeout(writer.write(chunk), 8000, '数据转发');
       writer.releaseLock();
       return;
@@ -2484,7 +2523,7 @@ function parse\u0076\u006c\u0065\u0073\u0073Header(buffer, userID) {
 
 async function pipeRemoteToWebSocket(remoteSocket, ws, vlessHeader, retry = null, isCurrent = null) {
   const seededTls = remoteSocket.__first;
-  if (seededTls) { delete remoteSocket.__first; try { ws.send(concatBytes(vlessHeader, seededTls).buffer); } catch (error) {} }
+  if (seededTls) { delete remoteSocket.__first; try { ws.send(concatBytes(vlessHeader, seededTls).buffer); statsAddDown(seededTls.byteLength); } catch (error) {} }
   let headerSent = Boolean(seededTls);
   let hasIncomingData = false;
   const stale = () => (typeof isCurrent === 'function' ? !isCurrent() : false);
@@ -2497,6 +2536,7 @@ async function pipeRemoteToWebSocket(remoteSocket, ws, vlessHeader, retry = null
       if (ws.readyState !== WS_READY_STATE_OPEN) break;
       const chunk = toBytes(value);
       if (!chunk.length) continue;
+      statsAddDown(chunk.length);
       if (!headerSent) {
         ws.send(concatBytes(vlessHeader, chunk).buffer);
         headerSent = true;
@@ -2517,6 +2557,7 @@ async function pipeRemoteToWebSocket(remoteSocket, ws, vlessHeader, retry = null
     if (ws.readyState === WS_READY_STATE_OPEN) ws.close(1011, '数据传输错误');
   } finally {
     try { reader.releaseLock(); } catch (error) {}
+    statsKick();
   }
 }
 
@@ -3460,7 +3501,8 @@ function yamlDocument(context, kind, meta = false) {
     '# 数据源 ' + (sourceUrl || '-') + (stale ? '（上游暂时不可用，已使用上次成功的数据）' : (context.sourceError ? '（上游暂时不可用）' : '')),
     '# 节点 ' + nodes.length + ' 个（中转 ' + nodes.filter((n) => n.group === 'relay').length + ' / 直连 ' + nodes.filter((n) => n.group === 'direct').length + ' / 代理 ' + nodes.filter((n) => n.group === 'proxy').length + '）· 地区 ' + regions.length + ' 个 · 每地区最多 ' + PER_REGION + ' 个',
     '# 排序依据：带宽 + 延迟综合评分，同地区只保留评分最高的几个',
-    '# 订阅流量 ' + formatTraffic(TRAFFIC_USED_BYTES) + ' / ' + formatTraffic(TRAFFIC_TOTAL_BYTES) +
+    '# 订阅流量 ' + (context.traffic ? statsBytes(context.traffic.upload + context.traffic.download) : formatTraffic(TRAFFIC_USED_BYTES)) +
+      ' / ' + formatTraffic(context.trafficTotal || TRAFFIC_TOTAL_BYTES) +
       ' · 到期 ' + formatTime(context.expireAt * 1000),
     '# 协议 ' + (kind === 'trojan' ? 'Trojan + WS + TLS（CFW / Verge 都可用）' : 'VLESS + WS + TLS（Clash Verge / Mihomo）'),
     '',
@@ -3505,7 +3547,7 @@ function yamlDocument(context, kind, meta = false) {
   ], rules).join('\n') + '\n';
 }
 
-async function handleSubscription(request, kind, mode = 'relay', ctx = null) {
+async function handleSubscription(request, kind, mode = 'relay', ctx = null, env = null) {
   const context = await buildContext(request, mode, ctx);
   const url = new URL(request.url);
   const ua = request.headers.get('user-agent') || '';
@@ -3516,6 +3558,14 @@ async function handleSubscription(request, kind, mode = 'relay', ctx = null) {
     : /mihomo|clash[-_ ]?verge|clash[-_. ]?meta|clashx|stash|flclash|meta/i.test(ua);
   // lazy：mihomo 系默认开（不选中的组不测），老内核不发；?lazy=1 / ?lazy=0 可强制
   context.lazy = url.searchParams.has('lazy') ? url.searchParams.get('lazy') !== '0' : null;
+  // KV 开启时用真实流量（本月累计）与 114T 额度；关闭时沿用内置的展示值
+  if (KV_ENABLED) {
+    const snapshot = await statsSnapshot(env);
+    if (snapshot) {
+      context.traffic = { upload: snapshot.month.up, download: snapshot.month.down };
+      context.trafficTotal = TRAFFIC_USED_BYTES;
+    }
+  }
   const body = yamlDocument(context, kind, meta);
   return new Response(body, {
     status: 200,
@@ -3529,8 +3579,9 @@ async function handleSubscription(request, kind, mode = 'relay', ctx = null) {
       'profile-web-page-url': 'https://' + context.hostName + '/' + PASSWORD + '/',
       // 客户端显示的流量与到期时间（Stash / Clash Verge / Shadowrocket 等会读取）
       'subscription-userinfo':
-        'upload=0; download=' + TRAFFIC_USED_BYTES +
-        '; total=' + TRAFFIC_TOTAL_BYTES + '; expire=' + context.expireAt,
+        'upload=' + (context.traffic ? context.traffic.upload : 0) +
+        '; download=' + (context.traffic ? context.traffic.download : TRAFFIC_USED_BYTES) +
+        '; total=' + (context.trafficTotal || TRAFFIC_TOTAL_BYTES) + '; expire=' + context.expireAt,
       'x-node-count': String(context.nodes.length),
       'x-region-count': String(context.regions.length),
       'x-generated-at': new Date().toISOString(),
@@ -3538,9 +3589,464 @@ async function handleSubscription(request, kind, mode = 'relay', ctx = null) {
   });
 }
 
-/* ==========================================================================
- * 面板
- * ========================================================================== */
+/* ---------------- 流量统计：可选 KV ---------------- */
+// 只在 KV_ENABLED 打开、且项目绑定了 STATS 命名空间时工作；关闭时数据面完全不碰 KV。
+// 口径：Worker 侧实际读写的字节（客户端中途异常断开、没发 close 帧时，Worker 仍会把远端数据读完，
+// 这部分也算进下行；正常客户端取消会发 close 帧，连接随即关闭，不会多算）。
+// 计数方式：每个 isolate 一个随机 id，只往自己那个 key 写，读的时候按前缀列出来求和，
+// 因此不会有“两个 isolate 抢同一个 key 互相覆盖”的丢数问题（KV 没有原子自增）。
+// 写次数：请求满 300 次写一次；或攒够 4MB 且距上次写满 5 分钟；或距上次写满 30 分钟。日写上限约 450 次。
+const statsState = {
+  iso: Math.random().toString(36).slice(2, 8),
+  req: 0,
+  up: 0,
+  down: 0,
+  lastFlush: 0,
+  busy: false,
+  writes: 0,
+  day: '',
+  dayWrites: 0,
+  cachedAt: 0,
+  cached: null,
+};
+
+function statsKV(env) {
+  const bind = (env || runtimeEnv || {})[STATS_BINDING];
+  return bind && typeof bind.get === 'function' && typeof bind.put === 'function' ? bind : null;
+}
+
+function statsBlocked(env) {
+  return KV_ENABLED && !statsKV(env);
+}
+
+function statsUTCDate(ms = Date.now()) {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function statsDateShift(date, days) {
+  const t = Date.parse(date + 'T00:00:00Z') + days * 86400000;
+  return new Date(t).toISOString().slice(0, 10);
+}
+
+function statsMonthOf(date) {
+  return date.slice(0, 7);
+}
+
+function statsAddReq() {
+  if (!KV_ENABLED) return;
+  statsState.req += 1;
+}
+
+function statsAddUp(bytes) {
+  if (!KV_ENABLED || !bytes) return;
+  statsState.up += bytes;
+}
+
+function statsAddDown(bytes) {
+  if (!KV_ENABLED || !bytes) return;
+  statsState.down += bytes;
+}
+
+// 一次 list 把整月所有分片读出来，按 key 里的日期分组：s:<yyyy-mm-dd>:<iso>
+// 这样画当月折线只需要 1 次 list + N 次 get，而不是每天各 list 一次
+async function statsMonthRows(kv, month) {
+  const prefix = 's:' + month + '-';
+  const names = [];
+  let cursor;
+  for (let i = 0; i < 8; i++) {
+    const page = await kv.list({ prefix, cursor });
+    for (const key of page.keys || []) names.push(key.name);
+    if (page.list_complete || !page.cursor) break;
+    cursor = page.cursor;
+  }
+  const days = new Map();
+  const chunk = 8;
+  for (let i = 0; i < names.length; i += chunk) {
+    const batch = names.slice(i, i + chunk);
+    const rows = await Promise.all(batch.map((name) => kv.get(name, 'json').catch(() => null)));
+    for (let j = 0; j < batch.length; j++) {
+      const row = rows[j];
+      if (!row) continue;
+      const date = batch[j].slice(2, 12);
+      const slot = days.get(date) || { req: 0, up: 0, down: 0 };
+      slot.req += row.req || 0;
+      slot.up += row.up || 0;
+      slot.down += row.down || 0;
+      days.set(date, slot);
+    }
+  }
+  return { names, days };
+}
+
+async function statsArchiveSum(kv) {
+  const names = [];
+  let cursor;
+  for (let i = 0; i < 8; i++) {
+    const page = await kv.list({ prefix: 'm:', cursor });
+    for (const key of page.keys || []) names.push(key.name);
+    if (page.list_complete || !page.cursor) break;
+    cursor = page.cursor;
+  }
+  const out = statsZero();
+  const chunk = 8;
+  for (let i = 0; i < names.length; i += chunk) {
+    const rows = await Promise.all(names.slice(i, i + chunk).map((name) => kv.get(name, 'json').catch(() => null)));
+    for (const row of rows) {
+      if (!row) continue;
+      out.req += row.req || 0;
+      out.up += row.up || 0;
+      out.down += row.down || 0;
+    }
+  }
+  return out;
+}
+
+function statsZero() {
+  return { req: 0, up: 0, down: 0 };
+}
+
+function statsSumRows(names, days) {
+  const out = statsZero();
+  for (const slot of days.values()) {
+    out.req += slot.req;
+    out.up += slot.up;
+    out.down += slot.down;
+  }
+  return out;
+}
+
+// 过去月份不保留每天的数据：把整月分片合成一条 m:<yyyy-mm>，然后删掉那些分片
+async function statsCloseMonth(kv, month) {
+  if (!month) return;
+  const archived = await kv.get('m:' + month, 'json').catch(() => null);
+  if (archived) return;
+  const { names, days } = await statsMonthRows(kv, month);
+  if (!names.length) return;
+  await kv.put('m:' + month, JSON.stringify(statsSumRows(names, days)));
+  const chunk = 8;
+  for (let i = 0; i < names.length; i += chunk) {
+    await Promise.all(names.slice(i, i + chunk).map((name) => kv.delete(name).catch(() => {})));
+  }
+}
+
+async function statsFlush(env) {
+  if (!KV_ENABLED || statsState.busy) return;
+  const kv = statsKV(env);
+  if (!kv) return;
+  const now = Date.now();
+  const today = statsUTCDate(now);
+  const state = statsState;
+  if (!state.req && !state.up && !state.down) return;
+  // 模块初始化时拿到的 Date.now() 在部分运行时不可靠，第一次真正处理请求时再对齐
+  if (!state.lastFlush) state.lastFlush = now;
+  const since = now - state.lastFlush;
+  const byCount = state.req >= STATS_FLUSH_REQ;
+  const byBytes = state.up + state.down >= STATS_FLUSH_BYTES;
+  // 只有存在流量时才按时间落盘：单纯的面板/订阅请求不该产生 KV 写入
+  const byTime = since >= STATS_FLUSH_MS && state.up + state.down > 0;
+  // 按次数：每 1000 次写一次，不受间隔限制
+  // 按流量：本 isolate 第一次攒够 16MB 就写，之后至少隔 10 分钟
+  // 按时间：攒了 30 分钟且有流量时写一次（同样受 10 分钟间隔与每日上限约束）
+  // 同一天第一次写时把当日写入次数清零
+  if (state.day !== today) {
+    state.day = today;
+    state.dayWrites = 0;
+  }
+  // 单 isolate 每日写入硬上限：到顶就只累计不落盘，第二天自然恢复
+  if (state.dayWrites >= STATS_MAX_WRITES) return;
+  const allow = byCount
+    || (byBytes && (state.writes === 0 || since >= STATS_MIN_GAP))
+    || (byTime && since >= STATS_MIN_GAP);
+  if (!allow) return;
+
+  const take = { req: state.req, up: state.up, down: state.down };
+  const key = 's:' + today + ':' + state.iso;
+  state.req = 0;
+  state.up = 0;
+  state.down = 0;
+  state.lastFlush = now;
+  state.busy = true;
+  try {
+    const previous = await kv.get(key, 'json').catch(() => null);
+    const next = {
+      req: (previous && previous.req || 0) + take.req,
+      up: (previous && previous.up || 0) + take.up,
+      down: (previous && previous.down || 0) + take.down,
+    };
+    await kv.put(key, JSON.stringify(next));
+    state.writes += 1;
+    state.dayWrites += 1;
+  } catch (error) {
+    // 写失败就把计数还回去，下次一起写
+    state.req += take.req;
+    state.up += take.up;
+    state.down += take.down;
+  } finally {
+    state.busy = false;
+  }
+}
+
+function statsKick() {
+  if (!KV_ENABLED) return;
+  const run = () => statsFlush(runtimeEnv).catch(() => {});
+  if (runtimeCtx && typeof runtimeCtx.waitUntil === 'function') runtimeCtx.waitUntil(run());
+  else run();
+}
+
+// 面板读取：本 isolate 缓存 10 秒，避免一次刷新就打十几次 list
+async function statsSnapshot(env) {
+  const kv = statsKV(env);
+  if (!kv) return null;
+  const now = Date.now();
+  if (statsState.cached && now - statsState.cachedAt < 10000) return statsState.cached;
+  const today = statsUTCDate(now);
+  const month = statsMonthOf(today);
+  const dayOfMonth = Number(today.slice(8, 10));
+  const weekday = (new Date(today + 'T00:00:00Z').getUTCDay() + 6) % 7; // 周一算 0
+  const weekStart = statsDateShift(today, -weekday);
+  const prevMonth = statsMonthOf(statsDateShift(today.slice(0, 7) + '-01', -1));
+
+  const { days } = await statsMonthRows(kv, month);
+  const at = (date) => days.get(date) || statsZero();
+  const todaySum = at(today);
+  const weekSum = statsZero();
+  for (let date = weekStart; date <= today; date = statsDateShift(date, 1)) {
+    const one = at(date);
+    weekSum.req += one.req;
+    weekSum.up += one.up;
+    weekSum.down += one.down;
+  }
+  const monthSum = statsZero();
+  for (const slot of days.values()) {
+    monthSum.req += slot.req;
+    monthSum.up += slot.up;
+    monthSum.down += slot.down;
+  }
+  const archived = await kv.get('m:' + month, 'json').catch(() => null);
+  if (archived) {
+    monthSum.req += archived.req || 0;
+    monthSum.up += archived.up || 0;
+    monthSum.down += archived.down || 0;
+  }
+
+  // 上月：已归档的只读合计；还没归档的先算出来，再折成 m:<上月> 并删掉每日分片
+  let prevSum = statsZero();
+  const prevArchived = await kv.get('m:' + prevMonth, 'json').catch(() => null);
+  if (prevArchived) {
+    prevSum = { req: prevArchived.req || 0, up: prevArchived.up || 0, down: prevArchived.down || 0 };
+  } else {
+    const prevRows = await statsMonthRows(kv, prevMonth);
+    prevSum = statsSumRows(prevRows.names, prevRows.days);
+    if (prevRows.names.length) {
+      await kv.put('m:' + prevMonth, JSON.stringify(prevSum));
+      const chunk = 8;
+      for (let i = 0; i < prevRows.names.length; i += chunk) {
+        await Promise.all(prevRows.names.slice(i, i + chunk).map((name) => kv.delete(name).catch(() => {})));
+      }
+    }
+  }
+
+  const archive = await statsArchiveSum(kv);
+  const total = {
+    req: monthSum.req + archive.req,
+    up: monthSum.up + archive.up,
+    down: monthSum.down + archive.down,
+  };
+
+  const chart = [];
+  for (let d = 1; d <= dayOfMonth; d++) {
+    const date = month + '-' + (d < 10 ? '0' + d : String(d));
+    const one = at(date);
+    chart.push({ day: d, up: one.up, down: one.down });
+  }
+
+  const snap = {
+    todayLabel: today,
+    monthLabel: month,
+    prevMonthLabel: prevMonth,
+    today: todaySum,
+    week: weekSum,
+    month: monthSum,
+    prev: prevSum,
+    total,
+    chart,
+    hasPrev: !!(prevSum.req || prevSum.up || prevSum.down),
+    at: now,
+  };
+  statsState.cached = snap;
+  statsState.cachedAt = now;
+  return snap;
+}
+
+function statsBytes(bytes) {
+  if (!bytes) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let value = bytes;
+  let i = 0;
+  while (value >= 1024 && i < units.length - 1) {
+    value /= 1024;
+    i += 1;
+  }
+  const digits = value >= 100 || i === 0 ? 0 : 1;
+  const text = value.toFixed(digits).replace(/\.0$/, '');
+  return text + ' ' + units[i];
+}
+
+function statsCount(n) {
+  return String(Math.round(n || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+// 纵轴取整：步长按 1 / 2 / 2.5 / 5 × 10^n 找，保证刻度都是整数倍，顶上刚好包住最大值
+function statsAxis(max) {
+  const span = Math.max(max || 0, 1);
+  // 先定单位（B/KB/MB/GB/TB），再在单位内取 1 / 2 / 5 / 10 的整倍步长，
+  // 这样刻度永远是「25 MB / 50 MB / 75 MB」这种整数，不会出现 23.8 MB
+  const units = [1, 1024, 1024 * 1024, 1024 * 1024 * 1024, 1024 * 1024 * 1024 * 1024];
+  let unit = 1;
+  for (const one of units) if (span / one >= 1) unit = one;
+  const scale = span / unit;
+  const target = scale / 4;
+  const pow = Math.pow(10, Math.floor(Math.log10(target)));
+  const norm = target / pow;
+  const mult = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10;
+  const step = Math.max(1, mult * pow * unit);
+  const axisMax = Math.ceil(span / step) * step;
+  const ticks = [];
+  for (let v = 0; v <= axisMax + step / 2; v += step) ticks.push(v);
+  return { axisMax, ticks };
+}
+
+// 点上的数值用短单位，避免长标签压线
+function statsCompact(bytes) {
+  if (!bytes) return '0';
+  const units = ['B', 'K', 'M', 'G', 'T'];
+  let value = bytes;
+  let i = 0;
+  while (value >= 1024 && i < units.length - 1) {
+    value /= 1024;
+    i += 1;
+  }
+  const text = value >= 10 || i === 0 ? String(Math.round(value)) : String(Math.round(value * 10) / 10);
+  return text + units[i];
+}
+
+// 单个系列画一张图：上行 / 下行 / 总计各一张，竖直排开
+function chartSeries(items, pick, dash, showX) {
+  let max = 0;
+  for (const item of items) max = Math.max(max, pick(item));
+  const { axisMax, ticks } = statsAxis(max);
+  const n = items.length;
+  const w = 720;
+  const h = 150;
+  const xPct = (i) => (100 * i) / (n - 1);
+  const yPct = (v) => 100 - (100 * v) / axisMax;
+  const xAt = (i) => (w * i) / (n - 1);
+  const yAt = (v) => h - (h * v) / axisMax;
+
+  const grid = ticks.map((value) =>
+    '<line x1="0" y1="' + yAt(value).toFixed(1) + '" x2="' + w + '" y2="' + yAt(value).toFixed(1) +
+    '" stroke="var(--line)" stroke-width="1" vector-effect="non-scaling-stroke"/>').join('');
+
+  const ordered = ticks.slice().reverse();
+  const yLabels = ordered.map((value, i) => {
+    const shift = i === 0 ? '0' : i === ordered.length - 1 ? '-100%' : '-50%';
+    return '<span style="top:' + yPct(value).toFixed(3) + '%;transform:translateY(' + shift + ')">' + statsBytes(value) + '</span>';
+  }).join('');
+
+  const labelEvery = n > 12 ? Math.ceil(n / 8) : 1;
+  const dots = items.map((item, i) => {
+    const v = pick(item);
+    return '<i class="dot' + (dash ? ' hollow' : ' solid') + '" style="left:' + xPct(i).toFixed(3) + '%;top:' + yPct(v).toFixed(3) + '%"></i>' +
+      '<span class="dot-tip" style="left:' + xPct(i).toFixed(3) + '%;top:' + yPct(v).toFixed(3) + '%" title="' +
+      item.day + ' 日 · ' + statsBytes(v) + '"></span>';
+  }).join('');
+
+  const values = items.map((item, i) => {
+    const last = i === n - 1;
+    if (!(i % labelEvery === 0 || last)) return '';
+    const shift = i === 0 ? '0' : last ? '-100%' : '-50%';
+    return '<span class="val" style="left:' + xPct(i).toFixed(3) + '%;top:' + yPct(pick(item)).toFixed(3) + '%;transform:translate(' + shift + ',-150%)">' +
+      statsCompact(pick(item)) + '</span>';
+  }).join('');
+
+  const xLabels = showX ? items.map((item, i) => {
+    const last = i === n - 1;
+    if (!(item.day === 1 || item.day % 5 === 0 || last)) return '';
+    const shift = i === 0 ? '0' : last ? '-100%' : '-50%';
+    return '<span style="left:' + xPct(i).toFixed(3) + '%;transform:translateX(' + shift + ')">' + item.day + '</span>';
+  }).join('') : '';
+
+  const path = items
+    .map((item, i) => (i ? 'L' : 'M') + xAt(i).toFixed(1) + ' ' + yAt(pick(item)).toFixed(1))
+    .join(' ');
+
+  let out = '<div class="plot">' +
+    '<div class="yaxis">' + yLabels + '</div>' +
+    '<div class="canvas">' +
+    '<svg class="svg" viewBox="0 0 ' + w + ' ' + h + '" preserveAspectRatio="none" role="img">' +
+    grid +
+    '<path d="' + path + '" fill="none" stroke="var(--fg)" stroke-width="1.6"' +
+    (dash ? ' stroke-dasharray="4 3"' : '') +
+    ' vector-effect="non-scaling-stroke" stroke-linejoin="round"/>' +
+    '</svg>' + dots + values +
+    '</div></div>';
+  if (showX) out += '<div class="xaxis">' + xLabels + '</div>';
+  return out;
+}
+
+function trafficChart(chart) {
+  if (!chart || chart.length < 2) {
+    return '<p class="note">这个月还没有两天的数据，暂时画不出折线。</p>';
+  }
+  const part = (title, inner) => '<div class="chart-part"><h3>' + title + '</h3>' + inner + '</div>';
+  return '<div class="charts">' +
+    part('上行', chartSeries(chart, (item) => item.up, true, false)) +
+    part('下行', chartSeries(chart, (item) => item.down, false, false)) +
+    part('总计', chartSeries(chart, (item) => item.up + item.down, false, true)) +
+    '</div>';
+}
+
+function statsRow(label, value) {
+  return '<div class="kv"><span>' + escapeHtml(label) + '</span><b>' + value + '</b></div>';
+}
+
+function trafficBody(snapshot, blocked) {
+  if (!KV_ENABLED) {
+    return '<section><h2>流量统计</h2>' +
+      statsRow('状态', '未开启') +
+      '<p class="note">开启 KV 才能统计。关闭状态下不统计、也不写 KV：把文件顶部用户配置里的 <code>KV_ENABLED</code> 改成 <code>true</code>，' +
+      '再给项目绑定一个变量名为 <code>STATS</code> 的 KV 命名空间，重新部署后本页开始累计。</p></section>';
+  }
+  if (blocked || !snapshot) {
+    return '<section><h2>流量统计</h2>' +
+      statsRow('状态', '已开启，但未绑定 KV') +
+      '<p class="note">统计已经打开，但项目没有绑定名为 <code>STATS</code> 的 KV 命名空间，代理与订阅请求会直接返回 503。' +
+      '绑定后重新部署即可。</p></section>';
+  }
+  const pct = Math.min(100, Math.round((snapshot.today.req / STATS_QUOTA) * 1000) / 10);
+  const card = (title, item, extra = '') =>
+    '<div class="card"><h3>' + title + '</h3>' +
+    statsRow('上行', statsBytes(item.up)) +
+    statsRow('下行', statsBytes(item.down)) +
+    statsRow('合计', statsBytes(item.up + item.down)) +
+    extra + '</div>';
+  const quota =
+    statsRow('请求次数', statsCount(snapshot.today.req) + ' / ' + statsCount(STATS_QUOTA)) +
+    '<div class="meter"><i style="width:' + pct + '%"></i></div>';
+  return '<section><h2>流量统计</h2>' +
+    '<p class="note">统计日 ' + escapeHtml(snapshot.todayLabel) + '，按 UTC 自然日统计（北京时间早上 8 点换日）。' +
+    '请求次数包含代理连接、订阅拉取与面板访问。</p>' +
+    '<p class="note">口径：上行 = 客户端发往目标，下行 = 目标发回客户端（Worker 侧实际读写的字节）。</p>' +
+    '</section>' +
+    '<div class="cards">' +
+    card('今日', snapshot.today, quota) +
+    card('本周', snapshot.week) +
+    card('本月（' + snapshot.monthLabel + '）', snapshot.month) +
+    card('累计', snapshot.total) +
+    (snapshot.hasPrev ? card('上月（' + snapshot.prevMonthLabel + '）', snapshot.prev) : '') +
+    '</div>' +
+    '<section><h2>本月每日</h2>' + trafficChart(snapshot.chart) + '</section>';
+}
 
 const escapeHtml = (value) => String(value == null ? '' : value).replace(/[&<>"']/g, (char) => ({
   '&': '&amp;',
@@ -3879,6 +4385,7 @@ const PANEL_BASE = '/' + PASSWORD;
 const PANEL_MENU = [
   { key: 'home', label: '首页', href: PANEL_BASE + '/', icon: 'home' },
   { key: 'proxy', label: '节点列表', href: PANEL_BASE + '/proxy', icon: 'nodes' },
+  { key: 'traffic', label: '流量统计', href: PANEL_BASE + '/traffic', icon: 'meter' },
   { key: 'download', label: '下载客户端', href: PANEL_BASE + '/download', icon: 'download' },
   { key: 'settings', label: '安全设置', href: PANEL_BASE + '/settings', icon: 'settings' },
   { key: 'github', label: '关于本站', href: PANEL_BASE + '/github', icon: 'info' },
@@ -3887,6 +4394,7 @@ const PANEL_MENU = [
 const PANEL_ICONS = {
   home: '<path d="M3.2 10.6 12 3.2l8.8 7.4"/><path d="M5.6 9.6V20.8h12.8V9.6"/>',
   nodes: '<rect x="3.4" y="3.4" width="7.2" height="7.2" rx="1.6"/><rect x="13.4" y="3.4" width="7.2" height="7.2" rx="1.6"/><rect x="3.4" y="13.4" width="7.2" height="7.2" rx="1.6"/><rect x="13.4" y="13.4" width="7.2" height="7.2" rx="1.6"/>',
+  meter: '<path d="M4.2 19.6h15.6"/><path d="M7.6 19.6v-7.2"/><path d="M12 19.6V5.4"/><path d="M16.4 19.6v-4.8"/>',
   download: '<path d="M12 3.4v11.2"/><path d="M7.6 10.4 12 14.8l4.4-4.4"/><path d="M4 19.6h16"/>',
   info: '<circle cx="12" cy="12" r="8.4"/><path d="M12 11.2v5.4"/><path d="M12 7.8v.9"/>',
   settings: '<path d="M12 3.4 5.4 6v5.6c0 4.1 2.7 7.3 6.6 9 3.9-1.7 6.6-4.9 6.6-9V6z"/><path d="M9.5 12.1l1.8 1.8 3.4-3.6"/>',
@@ -3902,6 +4410,36 @@ function panelIcon(name, size) {
 }
 
 const PANEL_CSS = `
+/* 流量统计 / 提示条 */
+.note{margin:10px 0 0;color:var(--dim);font-size:13px;line-height:1.75}
+.note code{padding:1px 5px;border:1px solid var(--line);border-radius:5px;background:var(--fill);font-size:12px}
+.warn{margin:0 0 14px;padding:10px 12px;border:1px solid var(--line);border-radius:9px;background:var(--fill);font-size:13px;line-height:1.7}
+.cards{display:grid;gap:12px;grid-template-columns:repeat(4,minmax(0,1fr));margin:0 0 18px}
+.cards .card{border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.cards .card h3{margin:0 0 8px;font-size:13px;font-weight:600;color:var(--dim)}
+@media (max-width:1080px){.cards{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:640px){.cards{grid-template-columns:1fr}}
+.charts{margin:2px 0 0}
+.charts .chart-part{position:relative}
+.charts .chart-part+.chart-part{margin-top:20px}
+.charts .chart-part h3{margin:0 0 6px;font-size:12px;font-weight:600;color:var(--dim)}
+.charts .plot{position:relative;height:150px;padding-left:54px}
+.charts .canvas{position:relative;height:150px}
+.charts .svg{display:block;width:100%;height:150px}
+.charts .dot{position:absolute;box-sizing:content-box;width:5px;height:5px;min-width:0;padding:0;border:0;margin:-2.5px 0 0 -2.5px;border-radius:50%;background:var(--fg);z-index:2}
+.charts .dot.solid{background:var(--fg)}
+.charts .dot.hollow{background:var(--bg);border:1.5px solid var(--dim)}
+.charts .val{position:absolute;font-size:10px;line-height:1;color:var(--dim);white-space:nowrap;z-index:2}
+.charts .dot-tip{position:absolute;width:12px;height:12px;margin:-6px 0 0 -6px;border-radius:50%;z-index:3}
+.charts .yaxis{position:absolute;left:0;top:0;bottom:0;width:48px;font-size:11px;line-height:1;color:var(--dim)}
+.charts .yaxis span{position:absolute;right:6px}
+.charts .xaxis{position:relative;height:16px;margin:4px 0 0 54px;font-size:11px;line-height:1;color:var(--dim)}
+.charts .xaxis span{position:absolute;top:0;white-space:nowrap}
+.legend{display:flex;gap:16px;align-items:center;font-size:12px;color:var(--dim);margin-top:4px}
+.legend .ln{display:inline-block;width:18px;height:0;border-top:2px solid var(--fg);vertical-align:middle;margin-right:6px}
+.legend .ln.dash{border-top-style:dashed;border-top-color:var(--dim)}
+.meter{height:6px;margin:10px 0 0;border-radius:99px;background:var(--fill);overflow:hidden}
+.meter i{display:block;height:100%;background:var(--ink)}
 :root{
   --bg:#fbfbfa;--fg:#1b1b1a;--dim:#75756f;--line:#e6e5e0;--fill:#f1f0ea;--ink:#1b1b1a;--inkfg:#fbfbfa;
   --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
@@ -4298,8 +4836,8 @@ function settingsBody(context) {
     '</div></section>';
 }
 
-async function renderAdminPage(request, pageKey, context) {
-  const titleOf = { home: '首页', proxy: '节点列表', download: '下载客户端', settings: '安全设置', github: '关于本站' };
+async function renderAdminPage(request, pageKey, context, env) {
+  const titleOf = { home: '首页', proxy: '节点列表', traffic: '流量统计', download: '下载客户端', settings: '安全设置', github: '关于本站' };
   const title = titleOf[pageKey] || '首页';
   let body = '';
   let script = '';
@@ -4307,8 +4845,12 @@ async function renderAdminPage(request, pageKey, context) {
   else if (pageKey === 'download') body = downloadBody(request);
   else if (pageKey === 'settings') { body = settingsBody(context); script = PANEL_COPY_JS; }
   else if (pageKey === 'github') { body = githubBody(); script = PANEL_GITHUB_JS; }
+  else if (pageKey === 'traffic') { body = trafficBody(await statsSnapshot(env), statsBlocked(env)); }
   else { body = homeBody(context); script = PANEL_HOME_JS + PANEL_COPY_JS; }
-  return new Response(panelShell(pageKey, title, body, script), {
+  const warn = statsBlocked(env)
+    ? '<div class="warn">KV 开关已打开，但没有绑定名为 ' + STATS_BINDING + ' 的 KV 命名空间：订阅与代理已停止服务。</div>'
+    : '';
+  return new Response(panelShell(pageKey, title, warn + body, script), {
     headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' },
   });
 }
