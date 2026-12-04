@@ -61,7 +61,7 @@ const MAX_NODES = 160;
 // 面板标题
 const PANEL_TITLE = 'Cloudflare免费代理';
 // 面板版本
-const PAGE_VERSION = 'v1.2.0';
+const PAGE_VERSION = 'v1.2.1';
 
 // 伪装nginx的版本号：只影响 404 / 405 的页脚与 server 头
 const NGINX_VERSION = '1.30.8';
@@ -418,6 +418,7 @@ export default {
       if (pathname === base + '/cfw') return await handleSubscription(request, 'trojan', 'relay', ctx, env); // 老链接兼容
       if (pathname === base + '/vless' || pathname === base + '/cv') return await handleSubscription(request, 'vless', 'relay', ctx, env);
       if (pathname === base + '/trojan') return await handleSubscription(request, 'trojan', 'relay', ctx, env);
+    if (pathname === base + '/pool') return await handlePoolSubscription(request, ctx);
       if (pathname === base + '/dl') return await handleDownloadProxy(url);
       if (pathname === base + '/download/flclash') return await handleDownloadPage(request, 'flclash');
       if (pathname === base + '/download/meta') return await handleDownloadPage(request, 'meta');
@@ -2308,19 +2309,35 @@ async function pipeRemoteRaw(remoteSocket, ws) {
   const seededRaw = remoteSocket.__first;
   if (seededRaw) { delete remoteSocket.__first; try { ws.send(seededRaw); statsAddDown(seededRaw.byteLength); } catch (error) {} }
   const reader = remoteSocket.readable.getReader();
+  // 空闲看门狗：上游连续 15 秒不吐数据就主动关连接，避免客户端无限挂起
+  let idleTimer = null;
+  let idleHit = false;
+  const bump = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      idleHit = true;
+      try { if (ws.readyState === WS_READY_STATE_OPEN) ws.close(1011, '上游 15s 无数据'); } catch (error) {}
+      closeSocket(remoteSocket);
+    }, 15000);
+  };
+  bump();
   try {
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
       if (ws.readyState !== WS_READY_STATE_OPEN) break;
       const chunk = toBytes(value);
-      if (chunk.length) { statsAddDown(chunk.length); ws.send(chunk); }
+      if (chunk.length) { statsAddDown(chunk.length); ws.send(chunk); bump(); }
     }
     if (ws.readyState === WS_READY_STATE_OPEN) ws.close(1000, '正常关闭');
   } catch (error) {
+    const detail = String((error && (error.message || error.code)) || error || '未知').replace(/\s+/g, ' ').slice(0, 80);
     if (!isNormalClose(error)) console.error('Trojan 转发错误:', error);
     closeSocket(remoteSocket);
+    try { if (ws.readyState === WS_READY_STATE_OPEN) ws.close(1011, '上游中断: ' + detail); } catch (error2) {}
   } finally {
+    if (idleTimer) clearTimeout(idleTimer);
+    if (idleHit) { try { reader.cancel(); } catch (error) {} }
     try { reader.releaseLock(); } catch (error) {}
     statsKick();
   }
@@ -3397,6 +3414,269 @@ dns:
 
 const quoteYaml = (value) => JSON.stringify(String(value));
 
+/* ---------------- 第三个订阅：免费代理池（客户端直连，不经 Cloudflare） ---------------- */
+// 只放「实测能连上目标」的节点，不放随机抽样：
+//   ① 每条候选都先向 www.gstatic.com:443 发 CONNECT，拿到 200 才算通过（失败冷却 10 分钟）；
+//   ② 通过后按 ip-api 批量反查代理 IP 的注册地，作为节点地区（缓存 30 分钟）；
+//   ③ 通过记录缓存 20 分钟，靠近期的实测耗时从快到慢排列，客户端拿到的是「这次测过能用」的那批。
+const POOL_SUB_LIMIT = 60;
+const POOL_VERIFY_TTL = 20 * 60 * 1000;
+const POOL_FAIL_TTL = 10 * 60 * 1000;
+const POOL_STALE_TTL = 6 * 60 * 60 * 1000;
+const POOL_GEO_TTL = 30 * 60 * 1000;
+const POOL_VERIFY_BUDGET = 4200;
+const POOL_PROBE_BATCH = 20;
+const POOL_PROBE_TIMEOUT = 1600;
+const POOL_DOC_TTL = 120 * 1000;
+let poolDoc = { at: 0, key: "", body: "" };
+const poolRecords = new Map();   // addr -> { ok, kind, cc, rtt, at }
+const poolCursor = { http: 0, socks: 0 };
+let poolGeo = { at: 0, map: new Map() };
+
+function rec_cc(addr) {
+  const rec = poolRecords.get(addr);
+  return (rec && rec.cc) || poolGeo.map.get(addr) || '';
+}
+
+function poolFresh(rec) {
+  if (!rec) return false;
+  return Date.now() - rec.at < (rec.ok ? POOL_VERIFY_TTL : POOL_FAIL_TTL);
+}
+
+function poolReady() {
+  const out = [];
+  for (const [addr, rec] of poolRecords) {
+    if (!rec.ok) continue;
+    if (Date.now() - rec.at > POOL_STALE_TTL) continue;
+    out.push([addr, rec]);
+  }
+  out.sort((a, b) => a[1].rtt - b[1].rtt);
+  return out;
+}
+
+async function poolLive(kind, addr) {
+  const started = Date.now();
+  let socket = null;
+  try {
+    socket = kind === 'socks5'
+      ? await connectViaSocks5Proxy(addr, 'www.gstatic.com', 443, new Uint8Array(0), POOL_PROBE_TIMEOUT)
+      : await connectViaHttpProxy(addr, 'www.gstatic.com', 443, new Uint8Array(0), POOL_PROBE_TIMEOUT);
+    return Date.now() - started;
+  } catch (error) {
+    return 0;
+  } finally {
+    closeSocket(socket);
+  }
+}
+
+async function poolProbeMany(kind, addrs, deadline) {
+  let probed = 0;
+  for (let index = 0; index < addrs.length; index += POOL_PROBE_BATCH) {
+    if (Date.now() > deadline) break;
+    const batch = addrs.slice(index, index + POOL_PROBE_BATCH);
+    const settled = await Promise.allSettled(batch.map(async (addr) => ({ addr, rtt: await poolLive(kind, addr) })));
+    for (const row of settled) {
+      probed += 1;
+      if (row.status !== 'fulfilled' || !row.value) continue;
+      const { addr, rtt } = row.value;
+      const old = poolRecords.get(addr) || {};
+      if (rtt > 0) poolRecords.set(addr, { ok: true, kind, cc: old.cc || '', rtt, at: Date.now() });
+      else poolRecords.set(addr, { ok: false, kind, cc: '', rtt: 0, at: Date.now() });
+    }
+  }
+  return probed;
+}
+
+function poolTake(pool, key, n) {
+  const picked = [];
+  if (!pool.length) return picked;
+  let guard = 0;
+  while (picked.length < n && guard < pool.length * 2) {
+    const addr = pool[poolCursor[key] % pool.length];
+    poolCursor[key] += 1;
+    guard += 1;
+    if (poolFresh(poolRecords.get(addr))) continue;
+    if (picked.indexOf(addr) >= 0) continue;
+    picked.push(addr);
+  }
+  return picked;
+}
+
+async function poolCandidates() {
+  const http = await loadHttpProxies();
+  const socks = (httpProxyCache && httpProxyCache.socks) || [];
+  return { http, socks };
+}
+
+async function poolVerifyRound(deadline, rounds = 2) {
+  const { http, socks } = await poolCandidates();
+  for (let round = 0; round < rounds; round += 1) {
+    if (Date.now() > deadline) break;
+    const httpBatch = poolTake(http, 'http', POOL_PROBE_BATCH * 2);
+    const socksBatch = poolTake(socks, 'socks', POOL_PROBE_BATCH);
+    if (httpBatch.length) await poolProbeMany('http', httpBatch, deadline);
+    if (socksBatch.length && Date.now() < deadline) await poolProbeMany('socks5', socksBatch, deadline);
+    if (!httpBatch.length && !socksBatch.length) break;
+  }
+}
+
+async function poolGeoWarm(addrs) {
+  try { await poolGeoOf(addrs); } catch (error) {}
+}
+
+async function poolGeoOne(addr) {
+  const cut = addr.lastIndexOf(':');
+  const ip = cut > 0 ? addr.slice(0, cut) : addr;
+  const pick = (value) => {
+    const cc = String(value || '').toUpperCase();
+    return /^[A-Z]{2}$/.test(cc) ? cc : '';
+  };
+  const ask = async (url, field, ms) => {
+    const text = await fetchTextTimed(url, ms);
+    const row = JSON.parse(text);
+    return pick(row && row[field]);
+  };
+  const tasks = [
+    ask('https://api.iplocation.net/?ip=' + encodeURIComponent(ip), 'country_code2', 2200),
+    ask('https://api.country.is/' + encodeURIComponent(ip), 'country', 2200),
+    ask('https://api.ip.sb/geoip/' + encodeURIComponent(ip), 'country_code', 2600),
+  ];
+  try {
+    return await Promise.any(tasks.map((task) => task.then((cc) => {
+      if (!cc) throw new Error('empty');
+      return cc;
+    })));
+  } catch (error) {
+    return '';
+  }
+}
+
+async function poolGeoOf(addrs) {
+  const fresh = Date.now() - poolGeo.at < POOL_GEO_TTL;
+  const missing = addrs.filter((addr) => !poolGeo.map.has(addr));
+  if (fresh && !missing.length) return poolGeo.map;
+  const list = (missing.length ? missing : addrs).slice(0, 12);
+  const map = new Map(poolGeo.map);
+  const deadline = Date.now() + 4000;
+  for (let index = 0; index < list.length; index += 8) {
+    if (Date.now() > deadline) break;
+    await Promise.all(list.slice(index, index + 8).map(async (addr) => {
+      const cc = await poolGeoOne(addr);
+      if (cc) map.set(addr, cc);
+    }));
+  }
+  poolGeo = { at: Date.now(), map };
+  return map;
+}
+
+async function buildPoolDocument(request, ctx = null) {
+  const url = new URL(request.url);
+  const hostName = url.host;
+  const cacheKey = hostName + '|' + url.search;
+  if (poolDoc.body && poolDoc.key === cacheKey && Date.now() - poolDoc.at < POOL_DOC_TTL) return poolDoc.body;
+  let geo = new Map();
+  if (poolReady().length < POOL_SUB_LIMIT) {
+    try {
+      const { http, socks } = await poolCandidates();
+      const deadline = Date.now() + POOL_VERIFY_BUDGET;
+      const httpBatch = poolTake(http, 'http', POOL_PROBE_BATCH * 2);
+      const socksBatch = poolTake(socks, 'socks', POOL_PROBE_BATCH);
+      const batch = httpBatch.concat(socksBatch);
+      // 关键：geo 查询与探测并行，否则探测会把 subrequest 预算吃光
+      const geoTask = batch.length ? poolGeoOf(batch).catch(() => new Map()) : Promise.resolve(new Map());
+      const jobs = [geoTask];
+      if (httpBatch.length) jobs.push(poolProbeMany('http', httpBatch, deadline));
+      if (socksBatch.length) jobs.push(poolProbeMany('socks5', socksBatch, deadline));
+      const [resolved] = await Promise.all(jobs);
+      geo = resolved instanceof Map ? resolved : new Map();
+    } catch (error) {
+      geo = new Map(poolGeo.map);
+    }
+  }
+  if (!geo.size) geo = new Map(poolGeo.map);
+  const ready = poolReady().slice(0, POOL_SUB_LIMIT);
+  const counter = new Map();
+  const proxies = ready.map(([addr, rec], index) => {
+    const cut = addr.lastIndexOf(':');
+    const server = addr.slice(0, cut);
+    const port = Number(addr.slice(cut + 1));
+    const cc = rec.cc || geo.get(addr) || '';
+    const nth = (counter.get(cc) || 0) + 1;
+    counter.set(cc, nth);
+    const name = cc
+      ? countryFlag(cc) + ' 直连-' + (REGION_NAMES[cc] || cc) + ' ' + nth
+      : '🌐 直连 ' + nth;
+    return { name, type: rec.kind === 'socks5' ? 'socks5' : 'http', server, port, kind: rec.kind, rtt: rec.rtt };
+  });
+  const names = proxies.map((proxy) => "      - '" + String(proxy.name).replace(/'/g, "''") + "'");
+  const httpCount = proxies.filter((p) => p.kind === 'http').length;
+  const head = [
+    '# 免费代理池 · ' + formatTime(Date.now()),
+    '# ' + proxies.length + ' 个已实测可连的公开代理（http ' + httpCount + ' / socks5 ' + (proxies.length - httpCount) + '）：客户端直接连代理服务器，不经过 Cloudflare',
+    '# 通过标准：向 www.gstatic.com:443 发 CONNECT 拿到 200；结果缓存 20 分钟，失败的冷却 10 分钟',
+    '# 流量不计入本站统计，也不受本站额度限制；这些代理由第三方提供，能看到你访问的目标，敏感操作请改用 Trojan / VLESS 订阅',
+    '',
+  ];
+  const body = head.concat([
+    withUnifiedDelay(CFW_BASE, url.searchParams.get('unified') !== '0').replace(/__HOST__/g, hostName),
+    '',
+    'proxies:',
+    proxies.length ? proxies.map((proxy) => [
+      '  - name: "' + proxy.name + '"',
+      '    type: ' + proxy.type,
+      '    server: ' + proxy.server,
+      '    port: ' + proxy.port,
+      '    udp: false',
+    ].join('\n')).join('\n\n') : '  []',
+    '',
+    'proxy-groups:',
+    '  - name: 🚀 节点选择',
+    '    type: select',
+    '    proxies:',
+    '      - 🔀 自动选择',
+  ], names, [
+    '  - name: 🔀 自动选择',
+    '    type: url-test',
+    '    url: http://www.gstatic.com/generate_204',
+    '    interval: ' + String(HEALTH_INTERVAL),
+    '    tolerance: 50',
+    '    lazy: true',
+    '    proxies:',
+  ], names, [
+    '',
+    'rules:',
+    '  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve',
+    '  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve',
+    '  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve',
+    '  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve',
+    '  - GEOIP,CN,DIRECT',
+    '  - MATCH,🚀 节点选择',
+  ]).join('\n') + '\n';
+  poolDoc = { at: Date.now(), key: cacheKey, body };
+  return body;
+}
+
+function poolWarm(ctx) {
+  if (!ctx || typeof ctx.waitUntil !== 'function') return;
+  ctx.waitUntil(poolVerifyRound(Date.now() + 12000, 4).catch(() => {}));
+}
+
+async function handlePoolSubscription(request, ctx = null) {
+  const hostName = new URL(request.url).host;
+  const body = await buildPoolDocument(request, ctx);
+  poolWarm(ctx);
+  return new Response(body, {
+    status: 200,
+    headers: {
+      'content-type': 'text/yaml; charset=utf-8',
+      'cache-control': 'no-store, max-age=0',
+      'content-disposition': 'attachment; filename="DirectPool-' + hostName + '.yaml"',
+      'profile-update-interval': String(UPDATE_INTERVAL_HOURS),
+      'profile-web-page-url': 'https://' + hostName + '/' + PASSWORD + '/',
+    },
+  });
+}
+
 function yamlProxy(node, kind, fingerprint = false) {
   const trojan = kind === 'trojan';
   const lines = [
@@ -4064,7 +4344,7 @@ const CLIENTS = {
   flclash: {
     key: 'flclash',
     title: 'FlClash',
-    repo: 'chen08209/FlClash',
+    repo: 'concord-net/FlClash',
     desc: 'Windows / macOS / Linux / Android，界面简洁，支持 Clash 订阅',
   },
   meta: {
@@ -4291,7 +4571,7 @@ async function handleDownloadPage(request, clientKey) {
 async function handleDownloadProxy(url) {
   const target = url.searchParams.get('u') || '';
   // 只允许三个客户端官方仓库的 release 资源
-  const allowed = /^https:\/\/github\.com\/(chen08209\/FlClash|MetaCubeX\/ClashMetaForAndroid|clash-verge-rev\/clash-verge-rev)\/releases\/download\//i.test(target);
+  const allowed = /^https:\/\/github\.com\/(?:chen08209|concord-net)\/FlClash\/releases\/download\/|^https:\/\/github\.com\/(?:MetaCubeX\/ClashMetaForAndroid|clash-verge-rev\/clash-verge-rev)\/releases\/download\//i.test(target);
   if (!allowed) return new Response('只允许下载官方客户端安装包', { status: 400 });
   try {
     const res = await fetch(target, { headers: { 'user-agent': 'cfnode-worker' }, redirect: 'follow' });
@@ -4527,6 +4807,16 @@ pre.out{white-space:pre-wrap;font-family:var(--mono);font-size:12.5px;color:var(
   .row{grid-template-columns:1fr}
   .act{justify-content:flex-start}
 }
+
+.modal{position:fixed;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.42);padding:20px}
+.modal[hidden]{display:none}
+.modal-box{width:100%;max-width:430px;background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:18px}
+.modal-box h3{margin:0 0 8px;font-size:15px;font-weight:600}
+.modal-box p{margin:0 0 14px;font-size:13px;line-height:1.7;color:var(--dim)}
+.modal-act{display:flex;gap:8px;justify-content:flex-end}
+#trace h2{display:flex;align-items:center;justify-content:space-between;gap:12px}
+#trace h2 .btn.mini{margin-left:auto;flex:0 0 auto}
+h2 .btn.mini{vertical-align:middle}
 `;
 
 const PANEL_FOLD_JS = `
@@ -4653,20 +4943,119 @@ const PANEL_PROXY_JS = `
 const PANEL_HOME_JS = `
 (function(){
   var box=document.getElementById('trace');
+  if(!box)return;
   function put(k,v){var el=box.querySelector('[data-k="'+k+'"]');if(el)el.textContent=v||'—';}
-  fetch('/cdn-cgi/trace',{cache:'no-store'}).then(function(r){return r.text();}).then(function(text){
-    var map={};
-    text.trim().split('\\n').forEach(function(line){
-      var i=line.indexOf('=');
-      if(i>0)map[line.slice(0,i)]=line.slice(i+1);
-    });
-    put('ip',map.ip);put('loc',map.loc);put('colo',map.colo);
-    put('http',map.http);put('tls',map.tls);put('warp',map.warp);
-  }).catch(function(){put('ip','读取失败');});
-})();
-`;
+  function badge(k,text,kind){var el=box.querySelector('[data-k="'+k+'"]');if(!el)return;el.innerHTML='<span class="badge '+kind+'">'+text+'</span>';}
+  function levelOf(score){
+    if(score>=90)return '干净';
+    if(score>=60)return '一般';
+    if(score>=30)return '偏高';
+    return '高';
+  }
+  function judgeasn(d){
+    var p=d.privacy||{},a=d.asn||{},score=100,tags=[];
+    if(p.is_bogon){score-=60;tags.push('保留地址');}
+    if(p.is_tor){score-=55;tags.push('Tor 出口');}
+    if(p.is_proxy){score-=35;tags.push('代理');}
+    if(p.is_vpn){score-=30;tags.push('VPN');}
+    if(p.is_icloud_relay){score-=25;tags.push('iCloud 中继');}
+    if(p.is_anonymous){score-=20;tags.push('匿名网络');}
+    if(p.is_hosting){score-=40;tags.push('机房');}
+    if(p.is_abuser){score-=20;tags.push('滥用记录');}
+    if(score<0)score=0;
+    if(score>100)score=100;
+    return {score:score,tags:tags,asnType:(a.type||'').toLowerCase()};
+  }
+  function typeOf(r){
+    var all=r.tags.join(' ');
+    if(all.indexOf('Tor')>=0)return ['Tor','bad'];
+    if(all.indexOf('代理')>=0)return ['代理','bad'];
+    if(all.indexOf('VPN')>=0)return ['VPN','bad'];
+    if(all.indexOf('iCloud')>=0)return ['iCloud 中继','bad'];
+    if(all.indexOf('机房')>=0)return ['机房','wait'];
+    if(r.asnType==='isp')return ['家宽/运营商','ok'];
+    if(r.asnType==='business')return ['企业专线','wait'];
+    return ['原生','ok'];
+  }
+  function render(d){
+    var a=d.asn||{},c=d.company||{},h=d.hosting||{};
+    var place=[d.country||'',d.subdivision||'',d.city||''].filter(Boolean).join(' · ');
+    put('geo',place||'未取到');
+    put('asn',(a.asn?String(a.asn)+' ':'')+(a.name||'未取到'));
+    put('isp',c.name||h.provider||a.name||'—');
+    var r=judgeasn(d);
+    var t=typeOf(r);
+    badge('type',t[0],t[1]);
+    var clean=box.querySelector('[data-k="clean"]');
+    if(clean){
+      var kind=r.score>=60?'ok':(r.score>=30?'wait':'bad');
+      clean.innerHTML='<span class="badge '+kind+'">'+r.score+' / 100</span> <span class="dim">'+levelOf(r.score)+'</span>';
+    }
+    put('scoretip',r.tags.length?r.tags.join(' · '):'无异常标记');
+  }
+  function reset(){
+    ['ip','loc','colo','http','tls','warp','geo','asn','isp','clean','scoretip'].forEach(function(k){put(k,'—');});
+    badge('type','—','wait');
+  }
+  function load(){
+    reset();
+    put('ip','读取中');
+    fetch('/cdn-cgi/trace',{cache:'no-store'}).then(function(r){return r.text();}).then(function(text){
+      var map={};
+      text.trim().split('\\n').forEach(function(line){
+        var i=line.indexOf('=');
+        if(i>0)map[line.slice(0,i)]=line.slice(i+1);
+      });
+      put('ip',map.ip);put('loc',map.loc);put('colo',map.colo);
+      put('http',map.http);put('tls',map.tls);put('warp',map.warp);
+      if(!map.ip)return;
+      put('geo','查询中');
+      var ctrl=typeof AbortController!=='undefined'?new AbortController():null;
+      var timer=ctrl?setTimeout(function(){ctrl.abort();},7000):0;
+      fetch('https://iplocate.io/api/lookup/'+map.ip,{cache:'no-store',headers:{'Accept':'application/json'},signal:ctrl?ctrl.signal:undefined})
+        .then(function(r){if(timer)clearTimeout(timer);return r.ok?r.json():null;})
+        .then(function(d){
+          if(!d||d.error){put('geo','查询失败');put('asn','—');put('isp','—');put('clean','—');put('scoretip','—');badge('type','未知','wait');return;}
+          render(d);
+        })
+        .catch(function(){if(timer)clearTimeout(timer);put('geo','接口不可达');put('asn','—');put('isp','—');put('clean','—');put('scoretip','—');badge('type','未知','wait');});
+    }).catch(function(){put('ip','读取失败');});
+  }
+  var refresh=document.getElementById('traceRefresh');
+  if(refresh)refresh.addEventListener('click',function(){
+    if(refresh.disabled)return;
+    refresh.disabled=true;
+    load();
+    setTimeout(function(){refresh.disabled=false;},1200);
+  });
+  load();
 
-function panelTraceRow(key, label) {
+  var modal=document.getElementById('warnModal');
+  var textEl=document.getElementById('warnText');
+  var okBtn=document.getElementById('warnOk');
+  var cancelBtn=document.getElementById('warnCancel');
+  var pending=null;
+  function closeModal(){if(modal)modal.hidden=true;pending=null;}
+  document.addEventListener('click',function(e){
+    var el=e.target&&e.target.closest?e.target.closest('[data-warn]'):null;
+    if(!el||!modal)return;
+    e.preventDefault();
+    e.stopPropagation();
+    pending=el;
+    if(textEl)textEl.textContent=el.getAttribute('data-warn')||'';
+    modal.hidden=false;
+  },true);
+  if(okBtn)okBtn.addEventListener('click',function(){
+    var el=pending;
+    closeModal();
+    if(!el)return;
+    el.removeAttribute('data-warn');
+    el.click();
+  });
+  if(cancelBtn)cancelBtn.addEventListener('click',closeModal);
+  if(modal)modal.addEventListener('click',function(e){if(e.target===modal)closeModal();});
+})();
+`;function panelTraceRow(key, label) {
   return '<div class="kv"><span class="k">' + label + '</span><span class="v" data-k="' + key + '">—</span></div>';
 }
 
@@ -4681,32 +5070,48 @@ function homeBody(context) {
   const fetched = context.fetchedAt ? new Date(context.fetchedAt).toLocaleString('zh-CN', { hour12: false }) : '—';
   const vless = origin + PANEL_BASE + '/vless';
   const trojan = origin + PANEL_BASE + '/trojan';
+  const pool = origin + PANEL_BASE + '/pool';
 
-  const subRow = (label, url, tags) =>
-    '<div class="row">' +
+  const subRow = (label, url, tags, warn) => {
+    const attr = warn ? ' data-warn="' + escapeHtml(warn) + '"' : '';
+    return '<div class="row" data-row="' + escapeHtml(label) + '">' +
       '<div class="meta"><span class="name">' + label + '</span>' +
         '<span class="pills">' + tags.map((t) => '<span class="pill">' + t + '</span>').join('') + '</span>' +
       '</div>' +
       '<div class="act">' +
-        '<a class="btn solid" href="clash://install-config?url=' + encodeURIComponent(url) + '">导入Clash</a>' +
-        '<button class="btn" type="button" data-copy="' + escapeHtml(url) + '">复制订阅链接</button>' +
+        '<a class="btn solid" href="clash://install-config?url=' + encodeURIComponent(url) + '"' + attr + '>导入Clash</a>' +
+        '<button class="btn" type="button" data-copy="' + escapeHtml(url) + '"' + attr + '>复制订阅链接</button>' +
       '</div>' +
       '<div class="val">' + escapeHtml(url) + '</div>' +
     '</div>';
+  };
 
-  return '<section id="trace"><h2>当前上网</h2><div class="two">' +
-      panelTraceRow('ip', '出口 IP') + panelTraceRow('loc', '地区') + panelTraceRow('colo', '机房') +
-      panelTraceRow('http', 'HTTP') + panelTraceRow('tls', 'TLS') + panelTraceRow('warp', 'WARP') +
+  return '<section id="trace"><h2>当前上网<button class="btn mini" type="button" id="traceRefresh">刷新</button></h2><div class="two">' +
+      panelTraceRow('ip', '出口 IP') + panelTraceRow('loc', '地区') +
+      panelTraceRow('geo', '定位') + panelTraceRow('asn', 'ASN') +
+      panelTraceRow('isp', '运营商') + panelTraceRow('clean', '纯净度') +
+      panelTraceRow('type', '类型') + panelTraceRow('scoretip', '质量') +
+      panelTraceRow('colo', '机房') + panelTraceRow('http', 'HTTP') +
+      panelTraceRow('tls', 'TLS') + panelTraceRow('warp', 'WARP') +
     '</div></section>' +
     '<section><h2>订阅</h2>' +
       subRow('Trojan', trojan, ['Clash for Windows', 'Clash Verge', 'FlClash']) +
       subRow('VLESS', vless, ['Clash Verge', 'FlClash']) +
+      subRow('免费代理池', pool, ['Clash for Windows', 'Clash Verge', 'FlClash'], '免费代理池里的服务器由第三方提供：对方能看到你访问的域名与内容，也可能记录、篡改或注入广告。请不要用它登录账号、支付或传输敏感数据。') +
     '</section>' +
     '<section><h2>站点</h2>' +
       '<div class="kv"><span class="k">节点数</span><span class="v">' + String((context.nodes || []).length) + '</span></div>' +
       '<div class="kv"><span class="k">到期</span><span class="v">' + escapeHtml(expireText) + '</span></div>' +
       '<div class="kv"><span class="k">更新时间</span><span class="v">' + escapeHtml(fetched) + '</span></div>' +
-    '</section>';
+    '</section>' +
+    '<div class="modal" id="warnModal" hidden><div class="modal-box">' +
+      '<h3>风险提示</h3>' +
+      '<p id="warnText"></p>' +
+      '<div class="modal-act">' +
+        '<button class="btn" type="button" id="warnCancel">取消</button>' +
+        '<button class="btn solid" type="button" id="warnOk">我了解，继续</button>' +
+      '</div>' +
+    '</div></div>';
 }
 
 // 面板节点列表用「见过的最多节点」：名字一旦出现就留在列表里，本次没生成的在浏览器里标离线
@@ -4821,6 +5226,7 @@ function settingsBody(context) {
       item('面板', origin + PANEL_BASE + '/') +
       item('WebSocket', PANEL_BASE + '/ws?ed=2560') +
       item('Trojan 订阅', origin + PANEL_BASE + '/trojan') +
+      item('免费代理池订阅', origin + PANEL_BASE + '/pool') +
       item('VLESS 订阅', origin + PANEL_BASE + '/vless') +
     '</section>' +
     '<section><h2>其它参数</h2>' +
