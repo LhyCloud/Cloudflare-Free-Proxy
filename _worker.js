@@ -61,7 +61,7 @@ const MAX_NODES = 160;
 // 面板标题
 const PANEL_TITLE = 'Cloudflare免费代理';
 // 面板版本
-const PAGE_VERSION = 'v1.2.1';
+const PAGE_VERSION = 'v1.2.2';
 
 // 伪装nginx的版本号：只影响 404 / 405 的页脚与 server 头
 const NGINX_VERSION = '1.30.8';
@@ -87,6 +87,14 @@ const STATS_FLUSH_BYTES = 16 * 1024 * 1024;
 const STATS_MIN_GAP = 10 * 60 * 1000;
 // 同一个 isolate 每个 UTC 日最多写几次（KV 免费额度 1000 次/天，这里留足余量）
 const STATS_MAX_WRITES = 24;
+// 历史分片合并：把「今天之前」每个日期的 s: 分片绝对求和成一条 d:<yyyy-mm-dd>
+// 单次调用最多花多少 KV 操作，超出就留到下一次（一次调用内的 subrequest 有上限）
+const STATS_MERGE_OPS = 400;
+// 同一个 isolate 两次合并尝试的最小间隔（其它 isolate 通过 d: 是否存在判断要不要再做）
+const STATS_MERGE_EVERY = 60 * 60 * 1000;
+// d: 写好之后至少等这么久才删对应分片：KV 是最终一致的，刚写完 d: 别的 isolate 可能还读不到；
+// 等情况稳定再删，最多只会多留一阵子分片（读取时已有 d: 的日期会忽略分片，不会重复统计）
+const STATS_MERGE_GRACE = 15 * 60 * 1000;
 
 /* ==========================================================================
  * 代理配置（部署时无需修改）
@@ -346,7 +354,7 @@ export default {
     runtimeEnv = env || null;
     // 每次请求记一次；落盘按「满 300 次」或「满 30 分钟」触发，闲置不写
     statsAddReq();
-    if (KV_ENABLED && ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(statsFlush(env).catch(() => {}));
+    if (KV_ENABLED && ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(Promise.all([statsFlush(env), statsMerge(env)]).catch(() => {}));
     userID = (env && (env.uuid || env.UUID)) || UUID;
     // 控制台环境变量可配自己的中转（逗号分隔，如 1.2.3.4:443），优先于公共池
     if (env && env.proxyip) {
@@ -3136,13 +3144,15 @@ async function pureProbeBatch() {
     const batch = cands.slice(index, index + PURE_RACE);
     const settled = await Promise.allSettled(batch.map(async (item) => {
       pureDebug.tried += 1;
-      return { item, result: await probePureRelayIp(item.ip, item.port, PURE_PROBE_TIMEOUT) };
+      // 判活用 x.com 的 trace（真实目标站点），中转机出口必须是 IPv4 才收：
+      // 对 www.cloudflare.com 是 v4 不代表对 x.com 是 v4（同一台机器可能按 AAAA 走 v6）
+      return { item, result: await probePureRelay({ addr: item.ip + ':' + item.port }, PURE_PROBE_TIMEOUT) };
     }));
     for (const row of settled) {
       if (row.status !== 'fulfilled') continue;
       const { item, result } = row.value;
       if (result) {
-        good.push({ key: item.key, addr: item.ip + ':' + item.port, ip: item.ip, port: item.port, egressIp: result.ip, egressLoc: result.loc, rtt: result.ms, okAt: Date.now() });
+        good.push({ key: item.key, addr: item.ip + ':' + item.port, ip: item.ip, port: item.port, egressIp: result.ip, egressLoc: result.loc, rtt: result.ms, reliable: result.reliable === true, okAt: Date.now() });
       } else {
         pureDead.set(item.key, Date.now());
       }
@@ -3927,22 +3937,44 @@ function statsAddDown(bytes) {
   statsState.down += bytes;
 }
 
-// 一次 list 把整月所有分片读出来，按 key 里的日期分组：s:<yyyy-mm-dd>:<iso>
-// 这样画当月折线只需要 1 次 list + N 次 get，而不是每天各 list 一次
+// 一次 list 把整月的数据读出来，按日期分组：
+//   d:<yyyy-mm-dd>         已经合并好的「当日合计」（今天之前的日期，权威值）
+//   s:<yyyy-mm-dd>:<iso>   分片（今天还在写；历史日期是合并前的残留）
+// 有 d: 的日期只认 d:，对应的 s: 分片一律忽略——合并删到一半也不会重复统计
 async function statsMonthRows(kv, month) {
-  const prefix = 's:' + month + '-';
-  const names = [];
+  const days = new Map();
+  const mergedDates = new Set();
+  const dayNames = [];
   let cursor;
   for (let i = 0; i < 8; i++) {
-    const page = await kv.list({ prefix, cursor });
-    for (const key of page.keys || []) names.push(key.name);
+    const page = await kv.list({ prefix: 'd:' + month + '-', cursor });
+    for (const key of page.keys || []) dayNames.push(key.name);
     if (page.list_complete || !page.cursor) break;
     cursor = page.cursor;
   }
-  const days = new Map();
   const chunk = 8;
-  for (let i = 0; i < names.length; i += chunk) {
-    const batch = names.slice(i, i + chunk);
+  for (let i = 0; i < dayNames.length; i += chunk) {
+    const batch = dayNames.slice(i, i + chunk);
+    const rows = await Promise.all(batch.map((name) => kv.get(name, 'json').catch(() => null)));
+    for (let j = 0; j < batch.length; j++) {
+      const row = rows[j];
+      if (!row) continue;
+      const date = batch[j].slice(2, 12);
+      mergedDates.add(date);
+      days.set(date, { req: row.req || 0, up: row.up || 0, down: row.down || 0 });
+    }
+  }
+  const shardNames = [];
+  cursor = undefined;
+  for (let i = 0; i < 8; i++) {
+    const page = await kv.list({ prefix: 's:' + month + '-', cursor });
+    for (const key of page.keys || []) shardNames.push(key.name);
+    if (page.list_complete || !page.cursor) break;
+    cursor = page.cursor;
+  }
+  const todo = shardNames.filter((name) => !mergedDates.has(name.slice(2, 12)));
+  for (let i = 0; i < todo.length; i += chunk) {
+    const batch = todo.slice(i, i + chunk);
     const rows = await Promise.all(batch.map((name) => kv.get(name, 'json').catch(() => null)));
     for (let j = 0; j < batch.length; j++) {
       const row = rows[j];
@@ -3955,7 +3987,7 @@ async function statsMonthRows(kv, month) {
       days.set(date, slot);
     }
   }
-  return { names, days };
+  return { names: dayNames.concat(shardNames), days };
 }
 
 async function statsArchiveSum(kv) {
@@ -4066,9 +4098,95 @@ async function statsFlush(env) {
   }
 }
 
+// 把「今天之前」的分片合并成当天的合计（幂等，可多 isolate 并发触发）：
+//   1. 算出该日所有 s: 分片之和，写成一条 d:<日期>（绝对覆盖写，不是累加）
+//   2. 确认 d: 在之后才删那些分片
+// 并发安全：写入的是「求和后的定值」，谁写都一样；真正换手时，写之前会再看一眼 d:
+// 是否已被别的 isolate 写好——分片只在 d: 之后才会被删，所以只要看见 d: 存在，
+// 就连「边删边算」的那个进程也不会把残缺的和写进去。
+let statsMergeAt = 0;
+let statsMergeBusy = false;
+
+async function statsMerge(env) {
+  if (!KV_ENABLED || statsMergeBusy) return;
+  const kv = statsKV(env);
+  if (!kv) return;
+  const now = Date.now();
+  if (statsMergeAt && now - statsMergeAt < STATS_MERGE_EVERY) return;
+  statsMergeAt = now;
+  statsMergeBusy = true;
+  try {
+    const today = statsUTCDate(now);
+    let ops = STATS_MERGE_OPS;
+    const byDate = new Map();
+    let cursor;
+    for (let i = 0; i < 8 && ops > 0; i++) {
+      const page = await kv.list({ prefix: 's:', cursor });
+      ops -= 1;
+      for (const key of page.keys || []) {
+        const name = key.name;
+        const date = name.slice(2, 12);
+        if (date >= today) continue; // 当天的分片还要继续写，不合并
+        const list = byDate.get(date);
+        if (list) list.push(name); else byDate.set(date, [name]);
+      }
+      if (page.list_complete || !page.cursor) break;
+      cursor = page.cursor;
+    }
+    for (const [date, list] of byDate) {
+      if (ops <= 0) break;
+      const dayKey = 'd:' + date;
+      let ready = await kv.get(dayKey, 'json').catch(() => null);
+      ops -= 1;
+      if (!ready) {
+        // 需要 list.length 次 get + 1 次复查 + 1 次 put，不够就留到下次
+        if (ops < list.length + 2) continue;
+        const sum = statsZero();
+        const chunk = 8;
+        for (let i = 0; i < list.length; i += chunk) {
+          const batch = list.slice(i, i + chunk);
+          const rows = await Promise.all(batch.map((name) => kv.get(name, 'json').catch(() => null)));
+          for (const row of rows) {
+            if (!row) continue;
+            sum.req += row.req || 0;
+            sum.up += row.up || 0;
+            sum.down += row.down || 0;
+          }
+        }
+        ops -= list.length;
+        // 全 0 不写：分片可能刚好还没传播过来，写个 0 会盖掉别的 isolate 已经写好的正确合计
+        if (!(sum.req || sum.up || sum.down)) continue;
+        const again = await kv.get(dayKey, 'json').catch(() => null);
+        ops -= 1;
+        if (again) {
+          ready = again;
+        } else {
+          try {
+            await kv.put(dayKey, JSON.stringify({ req: sum.req, up: sum.up, down: sum.down, at: now }));
+            ready = { req: sum.req, up: sum.up, down: sum.down, at: now };
+            ops -= 1;
+          } catch (error) {
+            ready = null;
+          }
+        }
+      }
+      // 分片不立刻删：等 d: 存在满 STATS_MERGE_GRACE 之后再删（见常量处的说明）
+      if (!ready || ops < list.length) continue;
+      if (!ready.at || now - ready.at < STATS_MERGE_GRACE) continue;
+      const chunk = 8;
+      for (let i = 0; i < list.length; i += chunk) {
+        await Promise.all(list.slice(i, i + chunk).map((name) => kv.delete(name).catch(() => {})));
+      }
+      ops -= list.length;
+    }
+  } finally {
+    statsMergeBusy = false;
+  }
+}
+
 function statsKick() {
   if (!KV_ENABLED) return;
-  const run = () => statsFlush(runtimeEnv).catch(() => {});
+  const run = () => Promise.all([statsFlush(runtimeEnv), statsMerge(runtimeEnv)]).catch(() => {});
   if (runtimeCtx && typeof runtimeCtx.waitUntil === 'function') runtimeCtx.waitUntil(run());
   else run();
 }
