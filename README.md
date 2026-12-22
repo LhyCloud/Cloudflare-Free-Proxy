@@ -403,7 +403,7 @@ Release/
 ├── README.md            ← 本文件
 ├── _worker.js           ← 直接粘贴/上传这一个文件
 ├── _worker.zip          ← 走 Pages 上传时用它（根目录即 _worker.js）
-├── versions.md          ← 版本记录（各版变化）
+├── CHANGELOG.md         ← 版本记录（各版变化）
 └── assets/
     ├── icon.png                ← 源图（Clash 小蓝猫官方 logo，512×512）
     ├── icon.svg                ← 矢量版（贝塞尔描迹，CF 橙渐变），README 顶部与面板 favicon 都用它

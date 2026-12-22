@@ -3197,7 +3197,7 @@ async function buildPureNodes(hostName, ctx = null) {
 }
 function pureNodeOf(item, index, hostName) {
   return {
-    name: '🌍 优质稳定中转' + (index ? ' ' + (index + 1) : '') + (item.egressLoc ? '·' + item.egressLoc : '') + (item.rtt ? '·' + item.rtt + 'ms' : '') + (item.reliable ? '·✓' : ''),
+    name: '🌍 优质稳定中转' + (index ? ' ' + (index + 1) : '') + (item.egressLoc ? '·' + item.egressLoc : '') + (item.rtt ? '·' + item.rtt + 'ms' : ''),
     server: hostName,
     port: 443,
     uuid: userID,
