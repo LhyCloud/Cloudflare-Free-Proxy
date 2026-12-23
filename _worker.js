@@ -61,7 +61,7 @@ const MAX_NODES = 160;
 // 面板标题
 const PANEL_TITLE = 'Cloudflare免费代理';
 // 面板版本
-const PAGE_VERSION = 'v1.2.2';
+const PAGE_VERSION = 'v1.2.2b';
 
 // 伪装nginx的版本号：只影响 404 / 405 的页脚与 server 头
 const NGINX_VERSION = '1.30.8';
@@ -4351,7 +4351,6 @@ function chartSeries(items, pick, dash, showX) {
     return '<span style="top:' + yPct(value).toFixed(3) + '%;transform:translateY(' + shift + ')">' + statsBytes(value) + '</span>';
   }).join('');
 
-  const labelEvery = n > 12 ? Math.ceil(n / 8) : 1;
   const dots = items.map((item, i) => {
     const v = pick(item);
     return '<i class="dot' + (dash ? ' hollow' : ' solid') + '" style="left:' + xPct(i).toFixed(3) + '%;top:' + yPct(v).toFixed(3) + '%"></i>' +
@@ -4359,9 +4358,9 @@ function chartSeries(items, pick, dash, showX) {
       item.day + ' 日 · ' + statsBytes(v) + '"></span>';
   }).join('');
 
+  // 每个点都显示数值（不再按天跳着标）
   const values = items.map((item, i) => {
     const last = i === n - 1;
-    if (!(i % labelEvery === 0 || last)) return '';
     const shift = i === 0 ? '0' : last ? '-100%' : '-50%';
     return '<span class="val" style="left:' + xPct(i).toFixed(3) + '%;top:' + yPct(pick(item)).toFixed(3) + '%;transform:translate(' + shift + ',-150%)">' +
       statsCompact(pick(item)) + '</span>';
