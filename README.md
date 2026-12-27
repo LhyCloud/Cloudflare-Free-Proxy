@@ -4,7 +4,9 @@
 
 # Cloudflare Free Proxy
 
-单文件 Cloudflare Worker：实时抓优选 IP、评分挑节点，生成 Trojan / VLESS 两份 Clash 订阅，它自己就是代理服务端。
+免费 安全 稳定 易部署
+
+单文件 Cloudflare Worker：集实时优选 IP，生成 Trojan / VLESS 订阅，代理服务于一体。
 
 [![Release](https://img.shields.io/github/v/release/LhyCloud/Cloudflare-Free-Proxy?style=flat-square&label=release)](https://github.com/LhyCloud/Cloudflare-Free-Proxy/releases/latest) [![Downloads](https://img.shields.io/github/downloads/LhyCloud/Cloudflare-Free-Proxy/total?style=flat-square&logo=github)](https://github.com/LhyCloud/Cloudflare-Free-Proxy/releases)
 
@@ -34,7 +36,7 @@
 - **代理-地区节点**：从免费池抽样、批量反查国家，按 12 个地区各挑一个固定出口，节点名直接带地区与实测耗时；连接时锁定那一台，全挂才回落。
 - **延迟检测就地应答**：客户端的 `generate_204` 由 Worker 直接回 `204`，不连上游，测出来就是纯链路 RTT。
 - **面板带密码**：`/<密码>/` 是唯一入口，左侧六个页面——首页（三份订阅的导入 / 复制、当前上网状态 + 归属地 / ASN / 运营商 / 质量，标题右侧可手动刷新）、节点列表、流量统计、下载客户端、安全设置、关于本站；没有登录，只靠路径保护，侧栏可折叠。
-- **只有秘密路径接受 WebSocket**：升级请求只认 `/<密码>/ws`，其它路径即使带 `Upgrade: websocket` 也只是 nginx 假页 404，扫描器看不出这里在跑代理。
+- **只有秘密路径接受 WebSocket**：升级请求只认 `/<密码>/ws`（v1.2.3 起也兼容老内核把 `?` 写成 `%3F` 的请求），其它路径即使带 `Upgrade: websocket` 也只是 nginx 假页 404，扫描器看不出这里在跑代理。
 - **流量统计（可选，用 KV）**：`KV_ENABLED` 打开后，面板多一页「流量统计」——今日 / 本周 / 本月 / 累计四块卡片，加「本月每日」上行、下行、总计三张折线图；按 isolate 分 key 累计、每小时把历史分片合并成日合计、跨月只留月合计，写入有次数 / 流量 / 时间三重门禁与单机每日上限，不会撞爆 KV 免费额度。关闭时完全不读写 KV。
 - **客户端展示**：`subscription-userinfo` 默认显示已用 114 T / 总量 514 T；开了 `KV_ENABLED` 就换成**本月真实上下行** / 总量 114 T。到期 7 天（滚动顺延），`profile-update-interval` 6 小时自动更新。
 
@@ -65,7 +67,7 @@
 
 | 位置 | 期望 |
 |---|---|
-| 面板标题 | 版本号 `v1.2.2b`；大标题是 `Cloudflare免费代理`（可用 `PANEL_TITLE` 改） |
+| 面板标题 | 版本号 `v1.2.3`；大标题是 `Cloudflare免费代理`（可用 `PANEL_TITLE` 改） |
 | 左侧菜单 | 首页 / 节点列表 / 流量统计 / 下载客户端 / 安全设置 / 关于本站，可折叠 |
 | 流量统计 | 默认关闭，页面显示「开启 KV 才能统计」；开启办法见下文「流量统计（KV 开关）」 |
 | 节点列表 | 卡片铺满整行，先显示「测试中」，跑一次生成后缺失的标离线 |
@@ -192,6 +194,8 @@
 1. **Profiles** → 输入框粘贴 `https://<域名>/<密码>/cfw` → **Download**（CFW 只认 Trojan）。
 2. 节点列表先选 **`🛡 自动代理`** 或 **`🔀 自动中转`**，再到 `🚀 节点选择` 里手挑具体节点。
 3. 延迟测试走 `generate_204`，由 Worker 就地回 204，数字接近你到 Cloudflare 边缘的 RTT（国内常见 30–200 ms）。
+
+> 老内核（Clash for Android 等老版 Clash）会把 WS 路径里的 `?` 编码成 `%3F` 发出去（`/<密码>/ws%3Fed=2560&mode=…`），v1.2.3 起对这个写法做了兼容：按同样的路径参数处理，不再 404。其它路径仍然 404。
 
 ### Clash Verge / Mihomo / FlClash
 
@@ -341,6 +345,7 @@ KV 免费额度：读 10 万 / 天、**写 1,000 / 天**、删 1,000 / 天、lis
 | 现象 | 原因 | 处理 |
 |---|---|---|
 | 面板能开，节点全部「超时」 | ① 客户端缓存了旧订阅；② 健康检查没收到 `204`（Trojan 必须真写回 HTTP 字节）；③ 目标域名解析失败 | 更新订阅；换 `/cfw` 再试；查 DNS 一条 |
+| 安卓老版 Clash 全部节点超时，其它客户端正常 | 老内核会把 WS 路径的 `?` 编码成 `%3F`，v1.1.0–v1.2.2b 的精确路径匹配会返回 404 | 用 v1.2.3 起已兼容；仍超时就换 FlClash / Verge / Mihomo 内核 |
 | 日志 `all DNS requests failed ... dns.cloudflare.com` | 配置里的境外 DoH 在国内超时，节点域名解析不出来 | 本版已去掉境外 DoH 并把节点域名写进 `fake-ip-filter`；**务必更新订阅** |
 | 节点连不上，ALPN 报错 | 客户端声明 ALPN `h2` 时 CF 选 h2，WebSocket `Upgrade` 永远等不到 `101` | 每个节点都带 `alpn: [http/1.1]`；更新订阅即可 |
 | `522` / `1101`，改代码也没用 | 脚本进入冻结态（上传时带不兼容的兼容标记，或代码与绑定分两次提交） | 删掉脚本重新创建，一次性上传 |
@@ -393,7 +398,7 @@ KV 免费额度：读 10 万 / 天、**写 1,000 / 天**、删 1,000 / 天、lis
 | `POOL_GEO_TTL` | 30 分钟 | 代理 IP 归属地缓存 |
 | `RELAY_PER_REGION` / `RELAY_RACE` / `RELAY_EXPLORE` | `2` / `2` / `0.05` | 中转：每区几条 / 并发几个 / 探索比例 |
 | `RELAY_COOLDOWN` / `RELAY_TTL` / `RELAY_QUALITY_TTL` | 10s→5min 阶梯 / 30 分钟 / 2 小时 | 冷却阶梯 / 列表缓存 / 出口质量缓存 |
-| `PAGE_VERSION` | `v1.2.2b` | 面板版本号 |
+| `PAGE_VERSION` | `v1.2.3` | 面板版本号 |
 | `NGINX_VERSION` | `1.30.8` | 假 nginx 的版本号（在「用户配置」区）；404 / 405 页脚与 `server:` 头共用，改它等于改了这两个页面的字节 |
 
 ## 目录

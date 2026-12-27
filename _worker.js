@@ -61,7 +61,7 @@ const MAX_NODES = 160;
 // 面板标题
 const PANEL_TITLE = 'Cloudflare免费代理';
 // 面板版本
-const PAGE_VERSION = 'v1.2.2b';
+const PAGE_VERSION = 'v1.2.3';
 
 // 伪装nginx的版本号：只影响 404 / 405 的页脚与 server 头
 const NGINX_VERSION = '1.30.8';
@@ -411,9 +411,26 @@ export default {
 
     // 代理流量：VLESS / Trojan 都走同一条 WebSocket，只有秘密路径接受升级
     if (upgrade === 'websocket') {
-      if (pathname !== base + '/ws') return nginx404();
+      // 老内核（Clash for Android 2.5.x 的 Clash v1.18）不拆 ws-opts.path 里的查询串，
+      // 而是把 `/cfnode2026/ws?ed=2560&mode=relay` 整段当路径，把 `?` 百分号编码成 `%3F`：
+      //   GET /cfnode2026/ws%3Fed=2560&mode=relay HTTP/1.1
+      // 以前不校验路径，所以能连（但 mode/rg 参数其实一直没被解析）；
+      // 现在路径必须精确等于 /ws，这类请求会 404。这里把 `%3F` 之后的部分还原成查询参数，
+      // 路径本身仍严格要求是 `/ws`，其他路径照旧 404。
+      let wsQuery = url.search ? url.search.slice(1) : '';
+      let wsPath = pathname;
+      if (wsPath !== base + '/ws') {
+        const mark = wsPath.toLowerCase().indexOf('%3f');
+        if (mark > 0 && wsPath.slice(0, mark) === base + '/ws') {
+          let tail = wsPath.slice(mark + 3);
+          try { tail = decodeURIComponent(tail); } catch (error) {}
+          wsQuery = wsQuery ? tail + '&' + wsQuery : tail;
+          wsPath = base + '/ws';
+        }
+      }
+      if (wsPath !== base + '/ws') return nginx404();
       try {
-        return await handleProxyWebSocket(request);
+        return await handleProxyWebSocket(request, wsQuery);
       } catch (error) {
         return new Response('', { status: 400 });
       }
@@ -1994,13 +2011,14 @@ async function readSocketData(data) {
   return new Uint8Array(0);
 }
 
-async function handleProxyWebSocket(request) {
+async function handleProxyWebSocket(request, wsQuery = null) {
   let forceRelay = false;
   let pinnedProxy = '';
   let relayRegion = '';
   let connMode = 'c';
   try {
-    const params = new URL(request.url).searchParams;
+    // wsQuery：旧内核把查询串编码进路径时，由路由层解码后传进来的查询串
+    const params = wsQuery !== null ? new URLSearchParams(wsQuery) : new URL(request.url).searchParams;
     forceRelay = params.get('via') === '1';
     const rawIp = params.get('ip') || '';
     const rawPort = params.get('port') || '';
