@@ -2,6 +2,7 @@
 
 | 版本 | 简介 | 要点 |
 |---|---|---|
+| **v1.2.4** | 新增其它客户端订阅 + 下载页加入 CFW | ① 新增 `/<密码>/v2ray`（VLESS 链接 base64，给 v2rayN / v2rayNG / NekoBox / Shadowrocket）、`/<密码>/singbox`（sing-box JSON，VLESS）、`/<密码>/surge`、`/<密码>/qx`、`/<密码>/loon`（均 Trojan）；② 五个链接在面板首页「订阅」区排在 Trojan / VLESS 两行正下方，支持导入的客户端各带一个导入按钮（v2rayNG / Shadowrocket / NekoBox / sing-box / Surge / Quantumult X / Loon），外加复制按钮；③ 下载页新增 v2rayN 与 Clash for Windows（`Z-Siqi/Clash-for-Windows_Chinese`，支持 `.7z` / `.deb` / `.tar.gz` / `.exe`，按系统分类），`/dl` 放行该仓库；④ 客户端链接校正：FlClash 指向 `concord-net/FlClash`、Mihomo Party 指向 `mihomo-party-org/clash-party`、Clash for Android 指向 `Kr328/ClashForAndroid`；⑤ 节点、分组、数据面一行未改，只增加格式生成 |
 | **v1.2.3** | 兼容老安卓客户端的 WS 路径 | 老内核（Clash for Android 等）会把 WS 路径中的 `?` 编码成 `%3F`，请求变成 `/<密码>/ws%3Fed=2560&mode=…`，v1.1.0 起路径白名单按精确匹配会直接 404，表现为安卓上全部节点超时。本版对该写法做兼容：路径以 `%3F` 结尾于 `/<密码>/ws` 时，把 `%3F` 之后解码回查询串（`mode`/`rg` 等照常解析）；其它路径仍是 nginx 假页 404。订阅与节点逻辑未改 |
 | **v1.2.2b** | 流量折线图全部标数值 | 本月每日三张折线图（上行 / 下行 / 总计）原先只隔几个点标一个数值，现在**每个点都标数值**（仍悬停显示当天完整字节数）；其余逻辑未改 |
 | **v1.2.2** | 历史流量合并 + 优质稳定中转判活 | ① KV 里的历史分片（`s:<日期>:<iso>`）每小时合并成一条日合计 `d:<日期>`，合并后旧分片延时删除（15 分钟宽限），流量页读一个月的分片从「每天几十次 get」降到「每天一次 get」，避免读额度被打爆；② 优质稳定中转判活改为 `CONNECT x.com:443` + `x.com/cdn-cgi/trace`，只收 `ip=` 为 IPv4 的出口，命中记为可靠；③ 中转池与免费代理池沿用上一版逻辑，未改 |

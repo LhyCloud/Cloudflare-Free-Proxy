@@ -61,7 +61,7 @@ const MAX_NODES = 160;
 // 面板标题
 const PANEL_TITLE = 'Cloudflare免费代理';
 // 面板版本
-const PAGE_VERSION = 'v1.2.3';
+const PAGE_VERSION = 'v1.2.4';
 
 // 伪装nginx的版本号：只影响 404 / 405 的页脚与 server 头
 const NGINX_VERSION = '1.30.8';
@@ -381,7 +381,9 @@ export default {
 
     // KV 开关打开但没绑定命名空间：订阅与代理直接拒绝（面板仍可打开，方便排错）
     if (statsBlocked(env) && (upgrade === 'websocket' ||
-      pathname === base + '/trojan' || pathname === base + '/vless' || pathname === base + '/cv' || pathname === base + '/cfw')) {
+      pathname === base + '/trojan' || pathname === base + '/vless' || pathname === base + '/cv' || pathname === base + '/cfw' ||
+      pathname === base + '/v2ray' || pathname === base + '/singbox' || pathname === base + '/surge' ||
+      pathname === base + '/qx' || pathname === base + '/loon')) {
       return new Response('KV 已开启但未绑定，服务已停止：请给项目绑定名为 ' + STATS_BINDING + ' 的 KV 命名空间\r\n', {
         status: 503,
         headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
@@ -443,11 +445,18 @@ export default {
       if (pathname === base + '/cfw') return await handleSubscription(request, 'trojan', 'relay', ctx, env); // 老链接兼容
       if (pathname === base + '/vless' || pathname === base + '/cv') return await handleSubscription(request, 'vless', 'relay', ctx, env);
       if (pathname === base + '/trojan') return await handleSubscription(request, 'trojan', 'relay', ctx, env);
+      if (pathname === base + '/v2ray') return await handleAltSubscription(request, 'v2ray', ctx, env);
+      if (pathname === base + '/singbox') return await handleAltSubscription(request, 'singbox', ctx, env);
+      if (pathname === base + '/surge') return await handleAltSubscription(request, 'surge', ctx, env);
+      if (pathname === base + '/qx') return await handleAltSubscription(request, 'qx', ctx, env);
+      if (pathname === base + '/loon') return await handleAltSubscription(request, 'loon', ctx, env);
     if (pathname === base + '/pool') return await handlePoolSubscription(request, ctx);
       if (pathname === base + '/dl') return await handleDownloadProxy(url);
       if (pathname === base + '/download/flclash') return await handleDownloadPage(request, 'flclash');
+      if (pathname === base + '/download/cfw') return await handleDownloadPage(request, 'cfw');
       if (pathname === base + '/download/meta') return await handleDownloadPage(request, 'meta');
       if (pathname === base + '/download/verge') return await handleDownloadPage(request, 'verge');
+      if (pathname === base + '/download/v2rayn') return await handleDownloadPage(request, 'v2rayn');
       if (pathname === base + '/selftest') return await handleSelftest(request);
       if (pathname === base + '/relay') {
         await loadRelayList();
@@ -3855,6 +3864,245 @@ function yamlDocument(context, kind, meta = false) {
   ], rules).join('\n') + '\n';
 }
 
+/* ---------------- 其它客户端订阅（v1.2.4）：只新增格式生成，节点与数据面完全复用 ---------------- */
+const ALT_SUBS = {
+  v2ray: { file: 'V2ray' },
+  singbox: { file: 'Singbox' },
+  surge: { file: 'Surge' },
+  qx: { file: 'QuantumultX' },
+  loon: { file: 'Loon' },
+};
+
+function altVlessLink(node) {
+  const host = node.host || '';
+  const params = [
+    'encryption=none',
+    'security=' + (node.tls ? 'tls' : 'none'),
+    'type=ws',
+    'host=' + encodeURIComponent(host),
+    'path=' + encodeURIComponent(node.path || ''),
+  ];
+  if (node.tls) params.push('sni=' + encodeURIComponent(host));
+  params.push('fp=chrome');
+  return 'vless://' + node.uuid + '@' + node.server + ':' + node.port + '?' + params.join('&') + '#' + encodeURIComponent(node.name);
+}
+
+function altBase64(text) {
+  const bytes = new TextEncoder().encode(text);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+// v2rayN / v2rayNG / NekoBox / Shadowrocket：一行一个 vless:// 链接，整体 base64
+function buildV2rayDocument(context) {
+  const lines = (context.nodes || []).map((node) => altVlessLink(node));
+  return altBase64(lines.join('\n') + '\n');
+}
+
+// sing-box：JSON 配置（VLESS + WS + TLS），分组与 Clash 一致
+function buildSingboxDocument(context) {
+  const nodes = context.nodes || [];
+  const pick = (group) => nodes.filter((node) => node.group === group).map((node) => node.name);
+  const relay = pick('relay');
+  const direct = pick('direct');
+  const proxy = pick('proxy');
+  const all = nodes.map((node) => node.name);
+  const groups = [];
+  if (relay.length) groups.push({ type: 'urltest', tag: '🔀 自动中转', outbounds: relay, url: 'http://www.gstatic.com/generate_204', interval: '300s', tolerance: 50 });
+  if (direct.length) groups.push({ type: 'urltest', tag: '🚀 自动直连', outbounds: direct, url: 'http://www.gstatic.com/generate_204', interval: '300s', tolerance: 50 });
+  if (proxy.length) groups.push({ type: 'urltest', tag: '🛡 自动代理', outbounds: proxy, url: 'http://www.gstatic.com/generate_204', interval: '300s', tolerance: 50 });
+  const selector = groups.map((item) => item.tag).concat(all);
+  const outbounds = [{ type: 'selector', tag: '🚀 节点选择', outbounds: selector, default: selector[0] }].concat(groups);
+  for (const node of nodes) {
+    outbounds.push({
+      type: 'vless',
+      tag: node.name,
+      server: node.server,
+      server_port: node.port,
+      uuid: node.uuid,
+      tls: { enabled: !!node.tls, server_name: node.host || '', insecure: false },
+      transport: { type: 'ws', path: node.path || '/', headers: { Host: node.host || '' } },
+    });
+  }
+  outbounds.push({ type: 'direct', tag: 'direct' });
+  const config = {
+    log: { level: 'warn' },
+    inbounds: [{ type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: 2080 }],
+    outbounds,
+    route: {
+      rules: [
+        { geoip: 'cn', outbound: 'direct' },
+        { ip_is_private: true, outbound: 'direct' },
+      ],
+      final: '🚀 节点选择',
+    },
+  };
+  return JSON.stringify(config, null, 2);
+}
+
+// Surge：Trojan + WS + TLS
+function buildSurgeDocument(context) {
+  const nodes = context.nodes || [];
+  const picks = (group) => nodes.filter((node) => node.group === group);
+  const lists = [picks('relay'), picks('direct'), picks('proxy')];
+  const names = ['🔀 自动中转', '🚀 自动直连', '🛡 自动代理'];
+  const groups = [];
+  lists.forEach((list, index) => {
+    if (!list.length) return;
+    groups.push(names[index] + ' = url-test, ' + list.map((node) => node.name).join(', ') +
+      ', url = http://www.gstatic.com/generate_204, interval = 300, tolerance = 50');
+  });
+  const groupNames = groups.map((row) => row.slice(0, row.indexOf(' =')));
+  const lines = nodes.map((node) => node.name + ' = trojan, ' + node.server + ', ' + node.port +
+    ', password=' + TROJAN_PASSWORD +
+    ', sni=' + (node.host || '') +
+    ', skip-cert-verify=false' +
+    ', ws=true' +
+    ', ws-path=' + (node.path || '/') +
+    ', ws-headers=Host:' + (node.host || ''));
+  return [
+    '[General]',
+    'loglevel = notify',
+    'dns-server = system, 223.5.5.5, 119.29.29.29',
+    'skip-proxy = 127.0.0.1, 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, localhost, *.local',
+    'bypass-system = true',
+    '',
+    '[Proxy]',
+    ...lines,
+    '',
+    '[Proxy Group]',
+    '🚀 节点选择 = select, ' + groupNames.concat(nodes.map((node) => node.name)).join(', '),
+    ...groups,
+    '',
+    '[Rule]',
+    'IP-CIDR,127.0.0.0/8,DIRECT,no-resolve',
+    'IP-CIDR,10.0.0.0/8,DIRECT,no-resolve',
+    'IP-CIDR,172.16.0.0/12,DIRECT,no-resolve',
+    'IP-CIDR,192.168.0.0/16,DIRECT,no-resolve',
+    'GEOIP,CN,DIRECT',
+    'FINAL,🚀 节点选择',
+  ].join('\n') + '\n';
+}
+
+// Quantumult X：Trojan + WS + TLS
+function buildQxDocument(context) {
+  const nodes = context.nodes || [];
+  const namesOf = (group) => nodes.filter((node) => node.group === group).map((node) => node.name);
+  const lines = nodes.map((node) =>
+    'trojan=' + node.server + ':' + node.port +
+    ', password=' + TROJAN_PASSWORD +
+    ', over-tls=true' +
+    ', tls-host=' + (node.host || '') +
+    ', skip-cert-verify=false' +
+    ', obfs=wss' +
+    ', obfs-host=' + (node.host || '') +
+    ', obfs-uri=' + (node.path || '/') +
+    ', tag=' + node.name);
+  const relay = namesOf('relay');
+  const direct = namesOf('direct');
+  const proxy = namesOf('proxy');
+  const out = [
+    '[general]',
+    'server_check_url = http://www.gstatic.com/generate_204',
+    '',
+    '[server_local]',
+    ...lines,
+    '',
+    '[policy]',
+    'static=🚀 节点选择, ' + ['自动中转', '自动直连', '自动代理'].concat(nodes.map((node) => node.name)).join(', '),
+    'static=自动中转, ' + (relay.length ? relay.join(', ') : '*'),
+    'static=自动直连, ' + (direct.length ? direct.join(', ') : '*'),
+    'static=自动代理, ' + (proxy.length ? proxy.join(', ') : '*'),
+    '',
+    '[filter_local]',
+    'ip-cidr, 127.0.0.0/8, direct',
+    'ip-cidr, 10.0.0.0/8, direct',
+    'ip-cidr, 172.16.0.0/12, direct',
+    'ip-cidr, 192.168.0.0/16, direct',
+    'geoip, cn, direct',
+    'final, 节点选择',
+  ];
+  return out.join('\n') + '\n';
+}
+
+// Loon：Trojan + WS + TLS
+function buildLoonDocument(context) {
+  const nodes = context.nodes || [];
+  const namesOf = (group) => nodes.filter((node) => node.group === group).map((node) => node.name);
+  const lines = nodes.map((node) =>
+    node.name + ' = trojan, ' + node.server + ', ' + node.port + ', ' + TROJAN_PASSWORD +
+    ', tls=true' +
+    ', skip-cert-verify=false' +
+    ', ws=true' +
+    ', ws-path=' + (node.path || '/') +
+    ', ws-headers=Host:' + (node.host || ''));
+  const relay = namesOf('relay');
+  const direct = namesOf('direct');
+  const proxy = namesOf('proxy');
+  const groups = [];
+  if (relay.length) groups.push('自动中转 = url-test, ' + relay.join(', ') + ', url=http://www.gstatic.com/generate_204, interval=300, tolerance=50');
+  if (direct.length) groups.push('自动直连 = url-test, ' + direct.join(', ') + ', url=http://www.gstatic.com/generate_204, interval=300, tolerance=50');
+  if (proxy.length) groups.push('自动代理 = url-test, ' + proxy.join(', ') + ', url=http://www.gstatic.com/generate_204, interval=300, tolerance=50');
+  const groupNames = ['自动中转', '自动直连', '自动代理'].filter((name) =>
+    (name === '自动中转' && relay.length) || (name === '自动直连' && direct.length) || (name === '自动代理' && proxy.length));
+  return [
+    '[General]',
+    'skip-proxy = 127.0.0.1, 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, localhost, *.local',
+    '',
+    '[Proxy]',
+    ...lines,
+    '',
+    '[Proxy Group]',
+    '🚀 节点选择 = select, ' + groupNames.concat(nodes.map((node) => node.name)).join(', '),
+    ...groups,
+    '',
+    '[Rule]',
+    'ip-cidr, 127.0.0.0/8, direct',
+    'ip-cidr, 10.0.0.0/8, direct',
+    'ip-cidr, 172.16.0.0/12, direct',
+    'ip-cidr, 192.168.0.0/16, direct',
+    'geoip, cn, direct',
+    'final, 🚀 节点选择',
+  ].join('\n') + '\n';
+}
+
+async function handleAltSubscription(request, format, ctx = null, env = null) {
+  const context = await buildContext(request, 'relay', ctx);
+  if (KV_ENABLED) {
+    try {
+      const snapshot = await statsSnapshot(env);
+      if (snapshot) {
+        context.traffic = { upload: snapshot.month.up, download: snapshot.month.down };
+        context.trafficTotal = TRAFFIC_USED_BYTES;
+      }
+    } catch (error) {}
+  }
+  const meta = ALT_SUBS[format] || ALT_SUBS.v2ray;
+  let body = '';
+  let type = 'text/plain; charset=utf-8';
+  if (format === 'v2ray') body = buildV2rayDocument(context);
+  else if (format === 'singbox') { body = buildSingboxDocument(context); type = 'application/json; charset=utf-8'; }
+  else if (format === 'surge') body = buildSurgeDocument(context);
+  else if (format === 'qx') body = buildQxDocument(context);
+  else if (format === 'loon') body = buildLoonDocument(context);
+  return new Response(body, {
+    status: 200,
+    headers: {
+      'content-type': type,
+      'cache-control': 'no-store, max-age=0',
+      'content-disposition': 'attachment; filename="' + meta.file + '-' + context.hostName + '"',
+      'profile-update-interval': String(UPDATE_INTERVAL_HOURS),
+      'profile-web-page-url': 'https://' + context.hostName + '/' + PASSWORD + '/',
+      'subscription-userinfo':
+        'upload=' + (context.traffic ? context.traffic.upload : 0) +
+        '; download=' + (context.traffic ? context.traffic.download : TRAFFIC_USED_BYTES) +
+        '; total=' + (context.trafficTotal || TRAFFIC_TOTAL_BYTES) + '; expire=' + context.expireAt,
+      'x-node-count': String((context.nodes || []).length),
+    },
+  });
+}
+
 async function handleSubscription(request, kind, mode = 'relay', ctx = null, env = null) {
   const context = await buildContext(request, mode, ctx);
   const url = new URL(request.url);
@@ -4474,31 +4722,48 @@ const escapeHtml = (value) => String(value == null ? '' : value).replace(/[&<>"'
 // 站点图标：Clash 小蓝猫（官方 logo 贝塞尔曲线描迹，纯矢量）；只在密码路径下提供
 const FAVICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Clash"><defs><linearGradient id="g" gradientUnits="objectBoundingBox" x1="0" y1="0.15" x2="0" y2="0.85"><stop offset="0.00" stop-color="#FBB86E"/><stop offset="0.14" stop-color="#F7AE62"/><stop offset="0.29" stop-color="#F4A254"/><stop offset="0.43" stop-color="#EE923F"/><stop offset="0.57" stop-color="#E87D26"/><stop offset="0.71" stop-color="#E1680C"/><stop offset="0.86" stop-color="#E0660A"/><stop offset="1.00" stop-color="#E0660A"/></linearGradient></defs><path fill="url(#g)" d="M357.9 83.7c5.1 -0.3 6 8.6 7.2 13.5c2.3 9.3 4.1 18.6 6 28c5.8 29.2 10.2 58.6 15 88c7.3 44.7 13.5 89.6 18.9 134.6c1.7 14 3.5 28 4.7 42.1c0.4 5 0.8 10 1 15.1c0.1 2.8 0.5 5.9 -1 8.3c-0.9 1.5 -3.2 1.4 -5 1.8c-3.4 0.7 -6.8 1.2 -10.2 1.6c-9.5 1 -19.1 1.3 -28.6 1.9c-29.8 1.9 -59.7 1.7 -89.5 1.9c-40.5 0.3 -81 0.2 -121.4 -2.8c-5.9 -0.4 -11.9 -0.9 -17.7 -2c-1.5 -0.3 -3.1 -0.5 -4.6 -1.2c-1.1 -0.5 -2.2 -1.5 -3.4 -1.5c-6.2 -0.3 -12.4 -0.3 -18.5 -1.3c-11.2 -1.8 -22.6 -6.2 -31.1 -13.6c-5.7 -4.9 -10.6 -11.2 -13.6 -18.2c-5.5 -12.9 -5.5 -29.1 0 -42c3.5 -8.4 10.3 -15.6 17.8 -20.7c6.4 -4.3 14.2 -8.1 21.8 -7.4c3.4 0.3 8 4 7.1 7.3c-1.3 4.4 -6.8 6.3 -10.6 8.9c-6.4 4.4 -12.9 9.6 -16.2 16.6c-2.4 5.2 -2.6 11.3 -2.2 17c0.6 7.4 5.2 14.6 10.8 19.4c5.3 4.5 12.4 6.8 19.3 8c4.3 0.7 8.6 1.2 12.9 1.5c1.2 0.1 3.2 0.6 3.6 -0.6c0.8 -1.8 0.3 -3.8 0.5 -5.7c0.6 -6.5 1.2 -13.1 1.9 -19.6c1.6 -15.6 3.3 -31.1 5.1 -46.7c6 -50.9 12.7 -101.7 20.6 -152.4c2.6 -17 5.5 -33.9 8.9 -50.8c1.2 -5.8 2.4 -11.6 4 -17.3c1 -3.8 1.7 -8.2 4.4 -11.1c1 -1.1 3 -0.8 4.4 -0.2c5.9 2.4 10.5 7.5 14.5 12.5c7 8.7 13 18.2 18.7 27.9c2.9 5 5.7 10.1 8.6 15.1c0.4 0.7 1.2 1.3 2 1.3c2.9 0 5.6 -1.3 8.4 -1.9c4.3 -0.8 8.6 -1.7 13 -2c12.2 -0.8 24.4 -1.4 36.6 -1c9.1 0.3 18.1 1.4 27.1 3c1.9 0.3 3.8 0.7 5.7 1.1c1.9 0.3 4.1 1.6 5.7 0.5c1.4 -1 1.7 -3 2.4 -4.6c1.5 -3.4 3.3 -6.7 5 -10c5.2 -10.1 10.4 -20.1 16.8 -29.4c3.4 -5 6.9 -11.9 12.9 -12.8z"/><g fill="#fff"><circle cx="211.5" cy="215" r="14.7"/><circle cx="334.5" cy="215" r="14.7"/><path d="M270.4 245.9c2.6 -0.4 4.1 3.3 6.1 5.1c0.7 0.7 1.7 1 2.6 1.3c2.8 1 5.9 -1 8.9 -0.8c0.6 0 1.5 0.7 1.3 1.3c-0.5 1.4 -2.5 1.6 -3.9 2.1c-3.1 1.1 -7 0.7 -9.8 -0.9c-1.8 -1 -3.6 -4.6 -5.3 -3.3c-2.1 1.6 -4 3.7 -6.6 4.6c-2.5 0.9 -5.5 0.6 -8 -0.4c-1.1 -0.4 -2.7 -0.8 -3 -2c-0.4 -1.5 3 -1 4.5 -0.5c1.5 0.5 3.2 0.2 4.9 0.2c3.6 -0.1 5.9 -4.1 8.4 -6.6z"/></g></svg>';
 
-// ---------------- 客户端下载页（FlClash / Meta / Verge） ----------------
+// ---------------- 客户端下载页（FlClash / Clash for Windows / Meta / Verge / v2rayN） ----------------
 const CLIENTS = {
   flclash: {
     key: 'flclash',
     title: 'FlClash',
     repo: 'concord-net/FlClash',
     desc: 'Windows / macOS / Linux / Android，界面简洁，支持 Clash 订阅',
+    platforms: 'Windows / macOS / Linux / Android',
+  },
+  cfw: {
+    key: 'cfw',
+    title: 'Clash for Windows',
+    repo: 'Z-Siqi/Clash-for-Windows_Chinese',
+    desc: 'Windows 桌面客户端，汉化改进版（支持 Mihomo 内核），支持 Clash 订阅',
+    platforms: 'Windows',
   },
   meta: {
     key: 'meta',
     title: 'Clash Meta for Android',
     repo: 'MetaCubeX/ClashMetaForAndroid',
     desc: '仅 Android，Mihomo 内核，功能最全',
+    platforms: 'Android',
   },
   verge: {
     key: 'verge',
     title: 'Clash Verge Rev',
     repo: 'clash-verge-rev/clash-verge-rev',
     desc: 'Windows / macOS / Linux 桌面客户端，Mihomo 内核',
+    platforms: 'Windows / macOS / Linux',
+  },
+  v2rayn: {
+    key: 'v2rayn',
+    title: 'v2rayN',
+    repo: '2dust/v2rayN',
+    desc: 'Windows / macOS / Linux 桌面客户端，支持 v2ray / VLESS / Trojan 订阅',
+    platforms: 'Windows / macOS / Linux',
   },
 };
-const CLIENT_ORDER = ['flclash', 'meta', 'verge'];
+const CLIENT_ORDER = ['flclash', 'cfw', 'meta', 'verge', 'v2rayn'];
 const RELEASE_CACHE = new Map();
 const RELEASE_TTL = 10 * 60 * 1000;
-const KEEP_EXT = ['.apk', '.exe', '.msi', '.zip', '.dmg', '.pkg', '.deb', '.rpm', '.appimage', '.tar.gz'];
+const KEEP_EXT = ['.apk', '.exe', '.msi', '.zip', '.7z', '.dmg', '.pkg', '.deb', '.rpm', '.appimage', '.tar.gz'];
 const SKIP_EXT_RE = /\.sig$|\.blockmap$|\.json$|\.ya?ml$|\.txt$/;
 
 function keepAsset(name) {
@@ -4632,9 +4897,9 @@ async function fillSizes(assets) {
 function platformOf(name) {
   const n = name.toLowerCase();
   if (n.includes('android') || n.endsWith('.apk')) return 'Android';
-  if (n.includes('windows') || /\.(exe|msi)$/.test(n) || n.includes('win')) return 'Windows';
-  if (n.includes('macos') || n.includes('darwin') || /\.(dmg|pkg)$/.test(n) || n.includes('aarch64.app')) return 'macOS';
   if (n.includes('linux') || /\.(deb|rpm|appimage)$/.test(n)) return 'Linux';
+  if (n.includes('macos') || n.includes('darwin') || n.includes('osx') || /\.(dmg|pkg)$/.test(n) || n.includes('aarch64.app')) return 'macOS';
+  if (n.includes('windows') || /\.(exe|msi)$/.test(n) || n.includes('win')) return 'Windows';
   return '其他';
 }
 
@@ -4705,8 +4970,8 @@ async function handleDownloadPage(request, clientKey) {
 
 async function handleDownloadProxy(url) {
   const target = url.searchParams.get('u') || '';
-  // 只允许三个客户端官方仓库的 release 资源
-  const allowed = /^https:\/\/github\.com\/(?:chen08209|concord-net)\/FlClash\/releases\/download\/|^https:\/\/github\.com\/(?:MetaCubeX\/ClashMetaForAndroid|clash-verge-rev\/clash-verge-rev)\/releases\/download\//i.test(target);
+  // 只允许这几个客户端官方仓库的 release 资源
+  const allowed = /^https:\/\/github\.com\/(?:(?:chen08209|concord-net)\/FlClash|Z-Siqi\/Clash-for-Windows_Chinese|MetaCubeX\/ClashMetaForAndroid|clash-verge-rev\/clash-verge-rev|2dust\/v2rayN)\/releases\/download\//i.test(target);
   if (!allowed) return new Response('只允许下载官方客户端安装包', { status: 400 });
   try {
     const res = await fetch(target, { headers: { 'user-agent': 'cfnode-worker' }, redirect: 'follow' });
@@ -5207,19 +5472,25 @@ function homeBody(context) {
   const trojan = origin + PANEL_BASE + '/trojan';
   const pool = origin + PANEL_BASE + '/pool';
 
-  const subRow = (label, url, tags, warn) => {
+  const subRow = (label, url, tags, warn, imports = []) => {
     const attr = warn ? ' data-warn="' + escapeHtml(warn) + '"' : '';
     return '<div class="row" data-row="' + escapeHtml(label) + '">' +
       '<div class="meta"><span class="name">' + label + '</span>' +
         '<span class="pills">' + tags.map((t) => '<span class="pill">' + t + '</span>').join('') + '</span>' +
       '</div>' +
       '<div class="act">' +
-        '<a class="btn solid" href="clash://install-config?url=' + encodeURIComponent(url) + '"' + attr + '>导入Clash</a>' +
+        imports.map((item) => '<a class="btn solid" href="' + escapeHtml(item[1]) + '"' + attr + '>' + escapeHtml(item[0]) + '</a>').join('') +
         '<button class="btn" type="button" data-copy="' + escapeHtml(url) + '"' + attr + '>复制订阅链接</button>' +
       '</div>' +
       '<div class="val">' + escapeHtml(url) + '</div>' +
     '</div>';
   };
+  const clashImport = (value) => ['导入Clash', 'clash://install-config?url=' + encodeURIComponent(value)];
+  const v2rayUrl = origin + PANEL_BASE + '/v2ray';
+  const singboxUrl = origin + PANEL_BASE + '/singbox';
+  const surgeUrl = origin + PANEL_BASE + '/surge';
+  const qxUrl = origin + PANEL_BASE + '/qx';
+  const loonUrl = origin + PANEL_BASE + '/loon';
 
   return '<section id="trace"><h2>当前上网<button class="btn mini" type="button" id="traceRefresh">刷新</button></h2><div class="two">' +
       panelTraceRow('ip', '出口 IP') + panelTraceRow('loc', '地区') +
@@ -5230,9 +5501,20 @@ function homeBody(context) {
       panelTraceRow('tls', 'TLS') + panelTraceRow('warp', 'WARP') +
     '</div></section>' +
     '<section><h2>订阅</h2>' +
-      subRow('Trojan', trojan, ['Clash for Windows', 'Clash Verge', 'FlClash']) +
-      subRow('VLESS', vless, ['Clash Verge', 'FlClash']) +
-      subRow('免费代理池', pool, ['Clash for Windows', 'Clash Verge', 'FlClash'], '免费代理池里的服务器由第三方提供：对方能看到你访问的域名与内容，也可能记录、篡改或注入广告。请不要用它登录账号、支付或传输敏感数据。') +
+      subRow('Trojan', trojan, ['Clash for Windows', 'Clash Verge', 'FlClash'], '', [clashImport(trojan)]) +
+      subRow('VLESS', vless, ['Clash Verge', 'FlClash'], '', [clashImport(vless)]) +
+      subRow('v2ray', v2rayUrl, ['v2rayN', 'v2rayNG', 'NekoBox', 'Shadowrocket'], '', [
+        ['导入 v2rayNG', 'v2rayng://install-sub?url=' + encodeURIComponent(v2rayUrl)],
+        ['导入 Shadowrocket', 'shadowrocket://add/sub://' + altBase64(v2rayUrl)],
+        ['导入 NekoBox', 'sn://subscription?url=' + encodeURIComponent(v2rayUrl)],
+      ]) +
+      subRow('sing-box', singboxUrl, ['sing-box', 'Hiddify', 'Karing'], '', [
+        ['导入 sing-box', 'sing-box://import-remote-profile?url=' + encodeURIComponent(singboxUrl)],
+      ]) +
+      subRow('Surge', surgeUrl, ['Surge'], '', [['导入 Surge', 'surge:///install-config?url=' + encodeURIComponent(surgeUrl)]]) +
+      subRow('Quantumult X', qxUrl, ['Quantumult X'], '', [['导入 Quantumult X', 'quantumult-x:///update-configuration?remote-resource=' + encodeURIComponent(qxUrl)]]) +
+      subRow('Loon', loonUrl, ['Loon'], '', [['导入 Loon', 'loon://import?sub=' + encodeURIComponent(loonUrl)]]) +
+      subRow('免费代理池', pool, ['Clash for Windows', 'Clash Verge', 'FlClash'], '免费代理池里的服务器由第三方提供：对方能看到你访问的域名与内容，也可能记录、篡改或注入广告。请不要用它登录账号、支付或传输敏感数据。', [clashImport(pool)]) +
     '</section>' +
     '<section><h2>站点</h2>' +
       '<div class="kv"><span class="k">节点数</span><span class="v">' + String((context.nodes || []).length) + '</span></div>' +
@@ -5280,13 +5562,11 @@ function proxyBody(context) {
 function downloadBody(request) {
   const url = new URL(request.url);
   const base = url.origin + PANEL_BASE;
-  const platformsOf = (key) => key === 'meta' ? 'Android'
-    : (key === 'flclash' ? 'Windows / macOS / Linux / Android' : 'Windows / macOS / Linux');
   const rows = CLIENT_ORDER.map((key) => {
     const client = CLIENTS[key];
     return '<div class="row">' +
       '<div class="meta"><span class="name">' + escapeHtml(client.title) + '</span>' +
-      '<span class="tag">' + escapeHtml(platformsOf(key)) + '</span></div>' +
+      '<span class="tag">' + escapeHtml(client.platforms || '') + '</span></div>' +
       '<div class="act"><a class="btn solid" href="' + escapeHtml(base) + '/download/' + key + '">查看安装包</a></div>' +
       '<div class="val">' + escapeHtml(client.desc) + '</div>' +
     '</div>';

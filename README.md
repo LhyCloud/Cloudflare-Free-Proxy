@@ -12,7 +12,7 @@
 
 [![Single file](https://img.shields.io/badge/single%20file-_worker.js-F6821F?style=flat-square)](_worker.js) [![Protocol](https://img.shields.io/badge/protocol-Trojan%20%2B%20VLESS-2f6feb?style=flat-square)](#订阅与分组) [![Runtime](https://img.shields.io/badge/runtime-Cloudflare%20Workers-FAAF40?style=flat-square&logo=cloudflare&logoColor=white)](https://workers.cloudflare.com/) [![Runtime](https://img.shields.io/badge/runtime-Cloudflare%20Pages-FAAF40?style=flat-square&logo=cloudflare&logoColor=white)](https://workers.cloudflare.com/)
 
-[功能](#功能) · [部署](#部署) · [订阅与分组](#订阅与分组) · [客户端用法](#客户端用法) · [节点风险](#节点风险与应对) · [下载页](#下载页) · [常见问题](#常见问题) · [配置项](#配置项) · [版本记录](CHANGELOG.md) · [目录](#目录) · [数据源](#数据源)
+[功能](#功能) · [部署](#部署) · [订阅与分组](#订阅与分组) · [客户端适配](#客户端适配) · [客户端用法](#客户端用法) · [节点风险](#节点风险与应对) · [下载页](#下载页) · [常见问题](#常见问题) · [配置项](#配置项) · [版本记录](CHANGELOG.md) · [目录](#目录) · [数据源](#数据源)
 
 </div>
 
@@ -67,7 +67,7 @@
 
 | 位置 | 期望 |
 |---|---|
-| 面板标题 | 版本号 `v1.2.3`；大标题是 `Cloudflare免费代理`（可用 `PANEL_TITLE` 改） |
+| 面板标题 | 版本号 `v1.2.4`；大标题是 `Cloudflare免费代理`（可用 `PANEL_TITLE` 改） |
 | 左侧菜单 | 首页 / 节点列表 / 流量统计 / 下载客户端 / 安全设置 / 关于本站，可折叠 |
 | 流量统计 | 默认关闭，页面显示「开启 KV 才能统计」；开启办法见下文「流量统计（KV 开关）」 |
 | 节点列表 | 卡片铺满整行，先显示「测试中」，跑一次生成后缺失的标离线 |
@@ -76,12 +76,17 @@
 
 ## 订阅与分组
 
-面板首页给出 **三个订阅链接**，都固定密码路径之后（前两个生成代理节点，第三个把免费代理直接交给客户端）：
+面板首页给出订阅链接，都固定在密码路径之后（前两个生成 Clash 代理节点，`/pool` 把免费代理直接交给客户端，其余是同一批节点的其它格式）：
 
 | 链接 | 协议 | 适用客户端 |
 |---|---|---|
 | `/cfw` | Trojan | Clash for Windows（**CFW 不支持 VLESS，只能用这个**）、Verge 也支持 |
 | `/cv` | VLESS | Clash Verge Rev / Mihomo / FlClash / Stash |
+| `/v2ray` | VLESS（base64 链接） | v2rayN / v2rayNG / NekoBox / Shadowrocket |
+| `/singbox` | VLESS | sing-box / Hiddify / Karing |
+| `/surge` | Trojan | Surge |
+| `/qx` | Trojan | Quantumult X |
+| `/loon` | Trojan | Loon |
 | `/pool` | http / socks5 直连 | 任意 Clash 内核；**不经过 Cloudflare**，见下文 |
 
 同义链接：`/trojan` 等价 `/cfw`；`/vless` 等价 `/cv`。
@@ -186,6 +191,51 @@
 
 原因是 `tryRelayRegion()` 在该地区没有可用中转时会**静默回落到「任意 6 条」**，于是几个区一起指向同一台机器。另外这些中转机多为 IPv6 出口，而 x.com 对 IPv6 访客一律返回 `403`（body 就是 `IPv6`），实测只有 IPv4 出口的那台能正常打开。要稳定，请在 `RELAY_LIST_SOURCES` 里换成自己可控的中转。
 
+
+## 客户端适配
+
+**Windows**
+
+- [Clash for Windows](https://github.com/Z-Siqi/Clash-for-Windows_Chinese)
+- [Clash Verge Rev](https://github.com/clash-verge-rev/clash-verge-rev)
+- [Mihomo Party（Clash Party）](https://github.com/mihomo-party-org/clash-party)
+- [FlClash](https://github.com/concord-net/FlClash)
+- [ClashMi](https://github.com/KaringX/clashmi)
+- [v2rayN](https://github.com/2dust/v2rayN)
+- [sing-box](https://github.com/SagerNet/sing-box)
+- [Hiddify](https://github.com/hiddify/hiddify-app)
+
+**Android**
+
+- [Clash for Android](https://github.com/Kr328/ClashForAndroid)
+- [ClashMetaForAndroid](https://github.com/MetaCubeX/ClashMetaForAndroid)
+- [FlClash](https://github.com/concord-net/FlClash)
+- [ClashMi](https://github.com/KaringX/clashmi)
+- [v2rayNG](https://github.com/2dust/v2rayNG)
+- [NekoBox（已归档）](https://github.com/MatsuriDayo/NekoBoxForAndroid)
+- [Karing](https://github.com/KaringX/karing)
+- [Hiddify](https://github.com/hiddify/hiddify-app)
+
+**iOS / iPadOS**
+
+- [ClashMi](https://github.com/KaringX/clashmi)
+- [Karing](https://github.com/KaringX/karing)
+- [sing-box](https://github.com/SagerNet/sing-box)
+- [Hiddify](https://github.com/hiddify/hiddify-app)
+
+**macOS**
+
+- [Clash Verge Rev](https://github.com/clash-verge-rev/clash-verge-rev)
+- [Mihomo Party（Clash Party）](https://github.com/mihomo-party-org/clash-party)
+- [FlClash](https://github.com/concord-net/FlClash)
+- [ClashMi](https://github.com/KaringX/clashmi)
+- [sing-box](https://github.com/SagerNet/sing-box)
+- [Hiddify](https://github.com/hiddify/hiddify-app)
+
+**路由器 / 软路由**
+
+- [OpenClash](https://github.com/vernesong/OpenClash)
+- [ShellCrash](https://github.com/juewuy/ShellCrash)
 
 ## 客户端用法
 
@@ -327,11 +377,13 @@ KV 免费额度：读 10 万 / 天、**写 1,000 / 天**、删 1,000 / 天、lis
 
 | 地址 | 内容 |
 |---|---|
-| `/<密码>/download` | 下载索引：FlClash / Clash Meta for Android / Clash Verge Rev |
+| `/<密码>/download` | 下载索引：FlClash / Clash for Windows / Clash Meta for Android / Clash Verge Rev / v2rayN |
 | `/<密码>/download/flclash` | FlClash（`concord-net/FlClash`，旧地址 `chen08209/FlClash` 已迁移） |
+| `/<密码>/download/cfw` | Clash for Windows（`Z-Siqi/Clash-for-Windows_Chinese`） |
 | `/<密码>/download/meta` | Clash Meta for Android（`MetaCubeX/ClashMetaForAndroid`） |
 | `/<密码>/download/verge` | Clash Verge Rev（`clash-verge-rev/clash-verge-rev`） |
-| `/<密码>/dl?u=<编码后的下载地址>` | Worker 中转下载，只放行上面三个仓库的 release 资源（FlClash 新旧两个 owner 都放行） |
+| `/<密码>/download/v2rayn` | v2rayN（`2dust/v2rayN`） |
+| `/<密码>/dl?u=<编码后的下载地址>` | Worker 中转下载，只放行上面五个仓库的 release 资源（FlClash 新旧两个 owner 都放行） |
 
 <p align="center">
   <img alt="下载客户端页" src="assets/dash-download.png" width="76%">
@@ -398,7 +450,7 @@ KV 免费额度：读 10 万 / 天、**写 1,000 / 天**、删 1,000 / 天、lis
 | `POOL_GEO_TTL` | 30 分钟 | 代理 IP 归属地缓存 |
 | `RELAY_PER_REGION` / `RELAY_RACE` / `RELAY_EXPLORE` | `2` / `2` / `0.05` | 中转：每区几条 / 并发几个 / 探索比例 |
 | `RELAY_COOLDOWN` / `RELAY_TTL` / `RELAY_QUALITY_TTL` | 10s→5min 阶梯 / 30 分钟 / 2 小时 | 冷却阶梯 / 列表缓存 / 出口质量缓存 |
-| `PAGE_VERSION` | `v1.2.3` | 面板版本号 |
+| `PAGE_VERSION` | `v1.2.4` | 面板版本号 |
 | `NGINX_VERSION` | `1.30.8` | 假 nginx 的版本号（在「用户配置」区）；404 / 405 页脚与 `server:` 头共用，改它等于改了这两个页面的字节 |
 
 ## 目录
