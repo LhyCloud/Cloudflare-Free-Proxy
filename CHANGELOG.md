@@ -2,7 +2,8 @@
 
 | 版本 | 简介 | 要点 |
 |---|---|---|
-| **v1.2.5** | 下载专用中转（VLESS + XHTTP）+ 节点列表修复 | ① 新增 `📥 下载专用中转`（VLESS + XHTTP packet-up，入口 `/<密码>/xhttp/`）：GET 下载流 + 多个小 POST 上传，放在 `🌍 优质稳定中转` 之后；只在 VLESS 订阅（`/vless`、`/cv`）下发，`/trojan`、`/cfw` 以及 `/v2ray`、`/singbox`、`/surge`、`/qx`、`/loon` 不下发；`/vless` 不再按 UA 限制该节点；② 节点列表首屏先显示「测试中」，浏览器拉一次 `/vless` 后按 Clash 配置顺序显示全部 VLESS 节点；每个地区固定 2 个中转/直连槽位（代理按国家同样补齐），缺少的显示为离线（如只有台湾 1 时显示「台湾 2」离线）；③ 面板首页 VLESS 订阅行与节点卡片加黑底「下载专线」标签，深色主题自动反色；节点卡片不再显示分组名，同地区代理节点相邻排列；④ 版本号保持 v1.2.5 |
+| **v1.2.5b** | WebSocket 下行背压；移除 XHTTP 下载专用中转 | ① VLESS / Trojan 的 WebSocket 下行转发加入 `bufferedAmount` 背压：发送队列超过 2MB 时暂停读取上游，降低大文件下载时发送队列堆积导致连接中断的概率；② 移除「下载专用中转」XHTTP 节点及相关代码、订阅项与面板标签，订阅恢复纯 WebSocket |
+| **v1.2.5** | 节点列表修复 | ① 节点列表首屏先显示「测试中」，浏览器拉一次 `/vless` 后按 Clash 配置顺序显示全部 VLESS 节点；每个地区固定 2 个中转/直连槽位（代理按国家同样补齐），缺少的显示为离线（如只有台湾 1 时显示「台湾 2」离线）；② 节点卡片不再显示分组名，同地区代理节点相邻排列；③ 版本号保持 v1.2.5 |
 | **v1.2.4** | 新增其它客户端订阅 + 下载页加入 CFW | ① 新增 `/<密码>/v2ray`（VLESS 链接 base64，给 v2rayN / v2rayNG / NekoBox / Shadowrocket）、`/<密码>/singbox`（sing-box JSON，VLESS）、`/<密码>/surge`、`/<密码>/qx`、`/<密码>/loon`（均 Trojan）；② 五个链接在面板首页「订阅」区排在 Trojan / VLESS 两行正下方，支持导入的客户端各带一个导入按钮（v2rayNG / Shadowrocket / NekoBox / sing-box / Surge / Quantumult X / Loon），外加复制按钮；③ 下载页新增 v2rayN 与 Clash for Windows（`Z-Siqi/Clash-for-Windows_Chinese`，支持 `.7z` / `.deb` / `.tar.gz` / `.exe`，按系统分类），`/dl` 放行该仓库；④ 客户端链接校正：FlClash 指向 `concord-net/FlClash`、Mihomo Party 指向 `mihomo-party-org/clash-party`、Clash for Android 指向 `Kr328/ClashForAndroid`；⑤ 节点、分组、数据面一行未改，只增加格式生成 |
 | **v1.2.3** | 兼容老安卓客户端的 WS 路径 | 老内核（Clash for Android 等）会把 WS 路径中的 `?` 编码成 `%3F`，请求变成 `/<密码>/ws%3Fed=2560&mode=…`，v1.1.0 起路径白名单按精确匹配会直接 404，表现为安卓上全部节点超时。本版对该写法做兼容：路径以 `%3F` 结尾于 `/<密码>/ws` 时，把 `%3F` 之后解码回查询串（`mode`/`rg` 等照常解析）；其它路径仍是 nginx 假页 404。订阅与节点逻辑未改 |
 | **v1.2.2b** | 流量折线图全部标数值 | 本月每日三张折线图（上行 / 下行 / 总计）原先只隔几个点标一个数值，现在**每个点都标数值**（仍悬停显示当天完整字节数）；其余逻辑未改 |

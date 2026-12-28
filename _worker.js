@@ -61,7 +61,7 @@ const MAX_NODES = 160;
 // 面板标题
 const PANEL_TITLE = 'Cloudflare免费代理';
 // 面板版本
-const PAGE_VERSION = 'v1.2.5';
+const PAGE_VERSION = 'v1.2.5b';
 
 // 伪装nginx的版本号：只影响 404 / 405 的页脚与 server 头
 const NGINX_VERSION = '1.30.8';
@@ -105,9 +105,6 @@ const NODE_SOURCES = ['https://github.com/xgonce/Cloudflare_IP'];
 
 // WebSocket 路径（与客户端配置一致）
 const WS_PATH = '/' + PASSWORD + '/ws?ed=2560';
-// XHTTP（下载专用中转）路径：只给这一个节点用，和高频 WebSocket 入口分开，同样藏在密码路径下
-const XHTTP_PATH = '/' + PASSWORD + '/xhttp/';
-
 // 可用于 TLS 的 Cloudflare 端口（不在列表里的端口按非 TLS 节点处理）
 const TLS_PORTS = new Set([443, 8443, 2053, 2083, 2087, 2096]);
 
@@ -300,6 +297,20 @@ const REGION_NAMES = {
 };
 
 const WS_READY_STATE_OPEN = 1;
+// WebSocket 下行背压：不让发送队列无限堆积（Cloudflare 运行时在持续满载时会断开连接）
+const WS_BUFFER_LIMIT = 2 * 1024 * 1024;
+const WS_BUFFER_WAIT_MS = 180000;
+
+// 等待 WebSocket 发送队列降到水位以下；客户端不是 WebSocket 时直接放行
+async function waitWsBuffer(ws) {
+  if (!ws || typeof ws.bufferedAmount !== 'number') return true;
+  const deadline = Date.now() + WS_BUFFER_WAIT_MS;
+  while (ws.readyState === WS_READY_STATE_OPEN && ws.bufferedAmount > WS_BUFFER_LIMIT) {
+    if (Date.now() > deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  return ws.readyState === WS_READY_STATE_OPEN;
+}
 
 // 与 nginx 默认 404 页完全一致（含 CRLF 与结尾换行），避免任何视觉/文本差异
 const NGINX_404_HTML =
@@ -383,7 +394,6 @@ export default {
 
     // KV 开关打开但没绑定命名空间：订阅与代理直接拒绝（面板仍可打开，方便排错）
     if (statsBlocked(env) && (upgrade === 'websocket' ||
-      pathname === base + '/xhttp' || pathname.startsWith(base + '/xhttp/') ||
       pathname === base + '/trojan' || pathname === base + '/vless' || pathname === base + '/cv' || pathname === base + '/cfw' ||
       pathname === base + '/v2ray' || pathname === base + '/singbox' || pathname === base + '/surge' ||
       pathname === base + '/qx' || pathname === base + '/loon')) {
@@ -391,16 +401,6 @@ export default {
         status: 503,
         headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
       });
-    }
-
-    // XHTTP 下载专用中转（packet-up：GET 下载流 + POST 小包上传）
-    if (pathname === base + '/xhttp' || pathname.startsWith(base + '/xhttp/')) {
-      if (upgrade === 'websocket') return nginx404();
-      try {
-        return await handleXhttpRequest(request, ctx);
-      } catch (error) {
-        return nginx404();
-      }
     }
 
     // 面板：全部挂在 /<密码>/ 下面，只靠路径保护（没有登录）。测试连通性页已下线
@@ -2121,203 +2121,6 @@ async function handleProxyWebSocket(request, wsQuery = null) {
   });
 }
 
-// XHTTP packet-up：GET /<密码>/xhttp/<sessionId> 是下载长连接（响应体流式返回），
-// POST /<密码>/xhttp/<sessionId>/<seq> 上传一个个小包，响应 200 表示入队。
-// Workers 要等整个请求体收完才会进入 fetch，所以 stream-one/stream-up 在 CF 上用不了；
-// Mihomo 的 packet-up 模式正好是「GET 下载 + 多个小 POST 上传」，这里按 Xray 的语义实现。
-const XHTTP_SESSION_TTL = 60 * 1000;
-const XHTTP_SESSION_MAX_AGE = 30 * 60 * 1000;
-const XHTTP_MAX_SESSIONS = 128;
-const XHTTP_MAX_QUEUE_BYTES = 8 * 1024 * 1024;
-const xhttpSessions = new Map();
-
-function xhttpSessionIdOf(value) {
-  const id = String(value || '');
-  return /^[A-Za-z0-9._~-]{1,128}$/.test(id) ? id : '';
-}
-
-function xhttpPruneSessions(now = Date.now()) {
-  for (const item of Array.from(xhttpSessions.values())) {
-    if ((!item.bound && now - item.lastAt > XHTTP_SESSION_TTL) || now - item.createdAt > XHTTP_SESSION_MAX_AGE) {
-      item.close();
-    }
-  }
-  if (xhttpSessions.size > XHTTP_MAX_SESSIONS) {
-    const ordered = Array.from(xhttpSessions.values()).sort((a, b) => a.lastAt - b.lastAt);
-    while (xhttpSessions.size > XHTTP_MAX_SESSIONS && ordered.length) {
-      const victim = ordered.shift();
-      if (victim && xhttpSessions.get(victim.id) === victim) victim.close();
-    }
-  }
-}
-
-function xhttpSessionOf(id) {
-  const existing = xhttpSessions.get(id);
-  if (existing) return existing;
-  const item = {
-    id,
-    createdAt: Date.now(),
-    lastAt: Date.now(),
-    bound: false,
-    closed: false,
-    nextSeq: 0,
-    packets: new Map(),
-    bytes: 0,
-    waiter: null,
-    adapter: null,
-    vless: null,
-    wake() {
-      if (this.waiter) {
-        const resolve = this.waiter;
-        this.waiter = null;
-        resolve();
-      }
-    },
-    close() {
-      if (this.closed) return;
-      this.closed = true;
-      this.packets.clear();
-      this.bytes = 0;
-      if (xhttpSessions.get(this.id) === this) xhttpSessions.delete(this.id);
-      this.wake();
-      const adapter = this.adapter;
-      const vless = this.vless;
-      this.adapter = null;
-      this.vless = null;
-      if (adapter) { try { adapter.close(1000, ''); } catch (error) {} }
-      if (vless) { try { vless.close(); } catch (error) {} }
-    },
-    push(seq, payload) {
-      if (this.closed || seq < this.nextSeq || this.packets.has(seq)) return;
-      this.packets.set(seq, payload);
-      this.bytes += payload.byteLength || 0;
-      this.lastAt = Date.now();
-      this.wake();
-    },
-    async nextChunk() {
-      while (!this.closed) {
-        const payload = this.packets.get(this.nextSeq);
-        if (payload) {
-          this.packets.delete(this.nextSeq);
-          this.bytes -= payload.byteLength || 0;
-          this.nextSeq += 1;
-          return payload;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-      return null;
-    },
-  };
-  xhttpSessions.set(id, item);
-  return item;
-}
-
-function handleXhttpDownload(request, sessionId, ctx = null) {
-  xhttpPruneSessions();
-  const item = xhttpSessionOf(sessionId);
-  if (item.bound) {
-    return new Response('Forbidden', { status: 403, headers: { 'cache-control': 'no-store' } });
-  }
-  item.bound = true;
-  item.lastAt = Date.now();
-  const stream = new TransformStream();
-  const writer = stream.writable.getWriter();
-  let closed = false;
-  const adapter = {
-    readyState: WS_READY_STATE_OPEN,
-    async send(data) {
-      if (closed) return;
-      const bytes = toBytes(data);
-      if (!bytes.length) return;
-      try {
-        await writer.write(bytes);
-      } catch (error) {
-        closed = true;
-        adapter.readyState = 3;
-        item.close();
-      }
-    },
-    close(code, reason) {
-      if (closed) return;
-      closed = true;
-      adapter.readyState = 3;
-      try { writer.close(); } catch (error) {}
-      item.close();
-    },
-  };
-  item.adapter = adapter;
-  const vless = createVlessSession(adapter, false, '', '', 'relay');
-  item.vless = vless;
-  const pump = (async () => {
-    try {
-      while (!item.closed) {
-        const payload = await item.nextChunk();
-        if (!payload || item.closed) break;
-        await vless.feed(payload);
-      }
-    } catch (error) {
-      console.error('xhttp 下载流失败:', error && error.message);
-      try { adapter.close(1011, '数据转发失败'); } catch (closeError) {}
-    }
-  })();
-  if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(pump.catch(() => {}));
-  return new Response(stream.readable, {
-    status: 200,
-    headers: {
-      'content-type': 'text/event-stream',
-      'cache-control': 'no-store',
-      'x-accel-buffering': 'no',
-    },
-  });
-}
-
-async function handleXhttpUpload(request, sessionId, seq) {
-  let payload;
-  try {
-    payload = new Uint8Array(await request.arrayBuffer());
-  } catch (error) {
-    return new Response('Bad Request', { status: 400, headers: { 'cache-control': 'no-store' } });
-  }
-  if (payload.byteLength > 2 * 1024 * 1024) {
-    return new Response('Payload Too Large', { status: 413, headers: { 'cache-control': 'no-store' } });
-  }
-  xhttpPruneSessions();
-  const item = xhttpSessionOf(sessionId);
-  const deadline = Date.now() + 15000;
-  while (!item.closed && item.bytes > XHTTP_MAX_QUEUE_BYTES && Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  if (item.closed) {
-    return new Response('Gone', { status: 410, headers: { 'cache-control': 'no-store' } });
-  }
-  if (payload.byteLength) item.push(seq, payload);
-  return new Response(null, { status: 200, headers: { 'cache-control': 'no-store' } });
-}
-
-function handleXhttpRequest(request, ctx = null) {
-  const url = new URL(request.url);
-  const prefix = '/' + PASSWORD + '/xhttp/';
-  const parts = url.pathname.startsWith(prefix) ? url.pathname.slice(prefix.length).split('/').filter(Boolean) : [];
-  const method = request.method.toUpperCase();
-  if (method === 'GET') {
-    if (parts.length !== 1) return new Response('Bad Request', { status: 400, headers: { 'cache-control': 'no-store' } });
-    const sessionId = xhttpSessionIdOf(parts[0]);
-    if (!sessionId) return new Response('Bad Request', { status: 400, headers: { 'cache-control': 'no-store' } });
-    return handleXhttpDownload(request, sessionId, ctx);
-  }
-  if (method === 'POST') {
-    if (parts.length !== 2) return new Response('Bad Request', { status: 400, headers: { 'cache-control': 'no-store' } });
-    const sessionId = xhttpSessionIdOf(parts[0]);
-    if (!sessionId || !/^\d{1,16}$/.test(parts[1])) {
-      return new Response('Bad Request', { status: 400, headers: { 'cache-control': 'no-store' } });
-    }
-    const seq = Number(parts[1]);
-    if (!Number.isSafeInteger(seq)) return new Response('Bad Request', { status: 400, headers: { 'cache-control': 'no-store' } });
-    return handleXhttpUpload(request, sessionId, seq);
-  }
-  return new Response('Method Not Allowed', { status: 405, headers: { 'cache-control': 'no-store' } });
-}
-
 function createVlessSession(serverWS, forceRelay = false, pinnedProxy = '', relayRegion = '', connMode = 'c') {
   let remoteSocket = null;
   let vlessResponseHeader = null;
@@ -2568,6 +2371,7 @@ async function pipeRemoteRaw(remoteSocket, ws) {
   bump();
   try {
     while (true) {
+      if (!(await waitWsBuffer(ws))) break;
       const { value, done } = await reader.read();
       if (done) break;
       if (ws.readyState !== WS_READY_STATE_OPEN) break;
@@ -2792,6 +2596,7 @@ async function pipeRemoteToWebSocket(remoteSocket, ws, vlessHeader, retry = null
   const reader = remoteSocket.readable.getReader();
   try {
     while (true) {
+      if (!(await waitWsBuffer(ws))) break;
       const { value, done } = await reader.read();
       if (done) break;
       hasIncomingData = true;
@@ -3472,30 +3277,6 @@ function pureNodeOf(item, index, hostName) {
   };
 }
 
-// 下载专用中转：只有这一个节点走 XHTTP（packet-up），和其它节点的 WS 入口完全分开。
-// 放在「🌍 优质稳定中转」后面；不兼容 XHTTP 的旧客户端订阅里不导出这个节点。
-function buildXhttpNode(hostName) {
-  return {
-    name: '📥 下载专用中转',
-    server: hostName,
-    port: 443,
-    uuid: userID,
-    host: hostName,
-    path: XHTTP_PATH,
-    tls: true,
-    region: '下载专用中转',
-    flag: '📥',
-    country: 'XHTTP',
-    city: '',
-    speed: 0,
-    latency: 0,
-    score: 0,
-    group: 'xhttp',
-    relayNode: true,
-    xhttp: true,
-  };
-}
-
 async function buildContext(request, mode = 'relay', ctx = null) {
   try { runtimeHost = new URL(request.url).host; } catch (error) {}
   const hostName = request.headers.get('Host') || new URL(request.url).host;
@@ -3597,7 +3378,6 @@ async function buildContext(request, mode = 'relay', ctx = null) {
   // 优质稳定中转：单独一组，只进「节点选择」
   let pureNodes = [];
   try { pureNodes = await buildPureNodes(hostName, ctx); } catch (error) { pureNodes = []; }
-  const xhttpNode = buildXhttpNode(hostName);
 
   // 按规则「应该生成」的节点名（与 Clash 配置顺序一致）：每个地区中转/直连各 2 个槽位，
   // 实际没生成的由面板标成离线，例如只有一个台湾时「台湾 2」显示离线
@@ -3648,7 +3428,6 @@ async function buildContext(request, mode = 'relay', ctx = null) {
     return result;
   })();
   const expectedNames = pureNodes.map((node) => node.name)
-    .concat([xhttpNode.name])
     .concat(relayOptimized.map((node) => node.name))
     .concat(expectedRelayRegions)
     .concat(directOptimized.map((node) => node.name))
@@ -3657,7 +3436,7 @@ async function buildContext(request, mode = 'relay', ctx = null) {
     .concat(expectedProxyPremium);
 
   // 优质稳定中转排最前：它是「无污染出口」的首选，客户端一眼就能选到
-  const nodes = pureNodes.concat([xhttpNode]).concat(relayOptimized).concat(relayRegionNodes).concat(directOptimized).concat(directRegionNodes).concat(proxyOptimized).concat(proxyPremium);
+  const nodes = pureNodes.concat(relayOptimized).concat(relayRegionNodes).concat(directOptimized).concat(directRegionNodes).concat(proxyOptimized).concat(proxyPremium);
   if (!nodes.length) throw new Error(snapshot.error || '没有可用节点');
 
   return {
@@ -4011,29 +3790,6 @@ async function handlePoolSubscription(request, ctx = null) {
 
 function yamlProxy(node, kind, fingerprint = false) {
   const trojan = kind === 'trojan';
-  // XHTTP 下载专用中转：只支持 VLESS + XHTTP，且只有支持 xhttp 的新版 Mihomo 才会导出
-  if (node.xhttp) {
-    const lines = [
-      '- name: ' + quoteYaml(node.name),
-      '  type: vless',
-      '  server: ' + quoteYaml(node.server),
-      '  port: ' + node.port,
-      '  uuid: ' + quoteYaml(node.uuid),
-      '  udp: false',
-      '  tls: ' + (node.tls ? 'true' : 'false'),
-    ];
-    if (node.tls) lines.push('  servername: ' + quoteYaml(node.host));
-    if (node.tls) lines.push('  alpn:', '    - h2');
-    if (fingerprint) lines.push('  client-fingerprint: chrome');
-    lines.push('  network: xhttp');
-    lines.push('  xhttp-opts:',
-      '    path: ' + quoteYaml(node.path),
-      '    host: ' + quoteYaml(node.host),
-      '    mode: packet-up',
-      '    no-grpc-header: true',
-    );
-    return lines.join('\n');
-  }
   const lines = [
     '- name: ' + quoteYaml(node.name),
     '  type: ' + (trojan ? 'trojan' : 'vless'),
@@ -4085,7 +3841,6 @@ function yamlGroups(nodes, meta = false, lazy = null) {
   const directList = pick('direct');
   const proxyList = pick('proxy');
   const pureList = pick('pure');
-  const xhttpList = pick('xhttp');
 
   const groups = [];
   const menu = [];
@@ -4095,8 +3850,8 @@ function yamlGroups(nodes, meta = false, lazy = null) {
   menu.push('    - ' + (meta ? '不使用节点' : 'DIRECT'));
 
   // 优质稳定中转排最前面（单节点，不带分组），其余节点按原顺序跟在分组后面
-  const pureEntries = pureList.concat(xhttpList).map((node) => '    - ' + quoteYaml(node.name));
-  const restEntries = nodes.filter((node) => node.group !== 'pure' && node.group !== 'xhttp').map((node) => '    - ' + quoteYaml(node.name));
+  const pureEntries = pureList.map((node) => '    - ' + quoteYaml(node.name));
+  const restEntries = nodes.filter((node) => node.group !== 'pure').map((node) => '    - ' + quoteYaml(node.name));
 
   groups.push([
     '- name: 🚀 节点选择',
@@ -4133,9 +3888,7 @@ function withUnifiedDelay(yaml, enabled) {
 function yamlDocument(context, kind, meta = false) {
   const { regions, sourceUrl, fetchedAt, stale } = context;
   const useMeta = meta || kind === 'vless';
-  const allNodes = context.nodes || [];
-  // 下载专线只在 VLESS 订阅里下发；Trojan 订阅永远不发这个节点
-  const nodes = allNodes.filter((node) => !node.xhttp || kind === 'vless');
+  const nodes = context.nodes || [];
   const head = [
     '# Cloudflare Pages 自动生成 · ' + formatTime(fetchedAt),
     '# 数据源 ' + (sourceUrl || '-') + (stale ? '（上游暂时不可用，已使用上次成功的数据）' : (context.sourceError ? '（上游暂时不可用）' : '')),
@@ -4144,7 +3897,7 @@ function yamlDocument(context, kind, meta = false) {
     '# 订阅流量 ' + (context.traffic ? statsBytes(context.traffic.upload + context.traffic.download) : formatTraffic(TRAFFIC_USED_BYTES)) +
       ' / ' + formatTraffic(context.trafficTotal || TRAFFIC_TOTAL_BYTES) +
       ' · 到期 ' + formatTime(context.expireAt * 1000),
-    '# 协议 ' + (kind === 'trojan' ? 'Trojan + WS + TLS（CFW / Verge 都可用）' : 'VLESS + WS + TLS（Clash Verge / Mihomo）') + (nodes.some((node) => node.xhttp) ? ' + XHTTP 下载节点' : ''),
+    '# 协议 ' + (kind === 'trojan' ? 'Trojan + WS + TLS（CFW / Verge 都可用）' : 'VLESS + WS + TLS（Clash Verge / Mihomo）'),
     '',
   ];
 
@@ -4391,8 +4144,6 @@ function buildLoonDocument(context) {
 
 async function handleAltSubscription(request, format, ctx = null, env = null) {
   const context = await buildContext(request, 'relay', ctx);
-  // 其它客户端订阅（v2ray/sing-box/Surge/QX/Loon）都不支持 xhttp，不导出这个节点
-  context.nodes = (context.nodes || []).filter((node) => !node.xhttp);
   if (KV_ENABLED) {
     try {
       const snapshot = await statsSnapshot(env);
@@ -4436,10 +4187,6 @@ async function handleSubscription(request, kind, mode = 'relay', ctx = null, env
   const meta = url.searchParams.has('meta')
     ? url.searchParams.get('meta') !== '0'
     : /mihomo|clash[-_ ]?verge|clash[-_. ]?meta|clashx|stash|flclash|meta/i.test(ua);
-  // 下载专线只在 VLESS 订阅里下发；Trojan 订阅不发（不再按客户端 UA 过滤）
-  if (kind === 'trojan') {
-    context.nodes = (context.nodes || []).filter((node) => !node.xhttp);
-  }
   // lazy：mihomo 系默认开（不选中的组不测），老内核不发；?lazy=1 / ?lazy=0 可强制
   context.lazy = url.searchParams.has('lazy') ? url.searchParams.get('lazy') !== '0' : null;
   // KV 开启时用真实流量（本月累计）与 114T 额度；关闭时沿用内置的展示值
@@ -5504,9 +5251,6 @@ section h2{margin-top:0}
 .tag{color:var(--dim);font-size:12.5px}
 .pills{display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap}
 .pill{display:inline-block;padding:1px 8px;border:1px solid var(--line);border-radius:999px;background:var(--fill);color:var(--dim);font-size:12px;line-height:18px;white-space:nowrap}
-.pill.dark{background:#111;border-color:#111;color:#fff}
-@media (prefers-color-scheme:dark){.pill.dark{background:var(--fg);border-color:var(--fg);color:var(--bg)}}
-.blk .n .pill{flex:none}
 .val{grid-column:1/-1;color:var(--dim);font-size:13px;word-break:break-all}
 .kv{display:flex;justify-content:space-between;gap:14px;padding:9px 0;border-top:1px solid var(--line);font-size:13.5px;flex-wrap:wrap}
 .kv:first-child{border-top:0}
@@ -5584,7 +5328,7 @@ function panelShell(active, title, body, script) {
     '</body></html>';
 }
 
-const PANEL_GROUP_LABEL = { pure: '优质稳定中转', xhttp: '下载专线', relay: '中转', direct: '直连', proxy: '代理', fast: '高速' };
+const PANEL_GROUP_LABEL = { pure: '优质稳定中转', relay: '中转', direct: '直连', proxy: '代理', fast: '高速' };
 
 function panelNodes(context) {
   return (context.nodes || []).map((node) => ({
@@ -5901,7 +5645,7 @@ function homeBody(context) {
     '</div></section>' +
     '<section><h2>订阅</h2>' +
       subRow('Trojan', trojan, ['Clash for Windows', 'Clash Verge', 'FlClash'], '', [clashImport(trojan)]) +
-      subRow('VLESS', vless, [['下载专线', 'dark'], 'Clash Verge', 'FlClash'], '', [clashImport(vless)]) +
+      subRow('VLESS', vless, ['Clash Verge', 'FlClash'], '', [clashImport(vless)]) +
       subRow('v2ray', v2rayUrl, ['v2rayN', 'v2rayNG', 'NekoBox', 'Shadowrocket'], '', [
         ['导入 v2rayNG', 'v2rayng://install-sub?url=' + encodeURIComponent(v2rayUrl)],
         ['导入 Shadowrocket', 'shadowrocket://add/sub://' + altBase64(v2rayUrl)],
