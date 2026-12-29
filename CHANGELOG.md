@@ -2,6 +2,7 @@
 
 | 版本 | 简介 | 要点 |
 |---|---|---|
+| **v1.2.5c** | 其他客户端订阅格式与导入按钮修复 | ① sing-box 配置移除已被 1.12+ 移除的 `geoip` 规则，`sing-box check` 通过；② Quantumult X：Trojan WSS 节点改为官方 `obfs=wss / obfs-host / obfs-uri / tls-verification=true` 写法，修正 `final` 策略名为「🚀 节点选择」，并移除无效的 QX 一键导入按钮（QX 没有导入整份配置的 URL scheme，保留复制链接）；③ Loon 所有节点补 `sni=`；④ 其余客户端导入按钮与订阅端点已核对可用 |
 | **v1.2.5b** | WebSocket 下行背压；移除 XHTTP 下载专用中转 | ① VLESS / Trojan 的 WebSocket 下行转发加入 `bufferedAmount` 背压：发送队列超过 2MB 时暂停读取上游，降低大文件下载时发送队列堆积导致连接中断的概率；② 移除「下载专用中转」XHTTP 节点及相关代码、订阅项与面板标签，订阅恢复纯 WebSocket |
 | **v1.2.5** | 节点列表修复 | ① 节点列表首屏先显示「测试中」，浏览器拉一次 `/vless` 后按 Clash 配置顺序显示全部 VLESS 节点；每个地区固定 2 个中转/直连槽位（代理按国家同样补齐），缺少的显示为离线（如只有台湾 1 时显示「台湾 2」离线）；② 节点卡片不再显示分组名，同地区代理节点相邻排列；③ 版本号保持 v1.2.5 |
 | **v1.2.4** | 新增其它客户端订阅 + 下载页加入 CFW | ① 新增 `/<密码>/v2ray`（VLESS 链接 base64，给 v2rayN / v2rayNG / NekoBox / Shadowrocket）、`/<密码>/singbox`（sing-box JSON，VLESS）、`/<密码>/surge`、`/<密码>/qx`、`/<密码>/loon`（均 Trojan）；② 五个链接在面板首页「订阅」区排在 Trojan / VLESS 两行正下方，支持导入的客户端各带一个导入按钮（v2rayNG / Shadowrocket / NekoBox / sing-box / Surge / Quantumult X / Loon），外加复制按钮；③ 下载页新增 v2rayN 与 Clash for Windows（`Z-Siqi/Clash-for-Windows_Chinese`，支持 `.7z` / `.deb` / `.tar.gz` / `.exe`，按系统分类），`/dl` 放行该仓库；④ 客户端链接校正：FlClash 指向 `concord-net/FlClash`、Mihomo Party 指向 `mihomo-party-org/clash-party`、Clash for Android 指向 `Kr328/ClashForAndroid`；⑤ 节点、分组、数据面一行未改，只增加格式生成 |

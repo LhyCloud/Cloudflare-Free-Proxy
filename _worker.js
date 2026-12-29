@@ -61,7 +61,7 @@ const MAX_NODES = 160;
 // 面板标题
 const PANEL_TITLE = 'Cloudflare免费代理';
 // 面板版本
-const PAGE_VERSION = 'v1.2.5b';
+const PAGE_VERSION = 'v1.2.5c';
 
 // 伪装nginx的版本号：只影响 404 / 405 的页脚与 server 头
 const NGINX_VERSION = '1.30.8';
@@ -4007,7 +4007,6 @@ function buildSingboxDocument(context) {
     outbounds,
     route: {
       rules: [
-        { geoip: 'cn', outbound: 'direct' },
         { ip_is_private: true, outbound: 'direct' },
       ],
       final: '🚀 节点选择',
@@ -4067,12 +4066,12 @@ function buildQxDocument(context) {
   const lines = nodes.map((node) =>
     'trojan=' + node.server + ':' + node.port +
     ', password=' + TROJAN_PASSWORD +
-    ', over-tls=true' +
-    ', tls-host=' + (node.host || '') +
-    ', skip-cert-verify=false' +
     ', obfs=wss' +
-    ', obfs-host=' + (node.host || '') +
+    ', obfs-host=' + (node.host || node.server) +
     ', obfs-uri=' + (node.path || '/') +
+    ', tls-verification=true' +
+    ', fast-open=false' +
+    ', udp-relay=true' +
     ', tag=' + node.name);
   const relay = namesOf('relay');
   const direct = namesOf('direct');
@@ -4096,7 +4095,7 @@ function buildQxDocument(context) {
     'ip-cidr, 172.16.0.0/12, direct',
     'ip-cidr, 192.168.0.0/16, direct',
     'geoip, cn, direct',
-    'final, 节点选择',
+    'final, 🚀 节点选择',
   ];
   return out.join('\n') + '\n';
 }
@@ -4109,6 +4108,7 @@ function buildLoonDocument(context) {
     node.name + ' = trojan, ' + node.server + ', ' + node.port + ', ' + TROJAN_PASSWORD +
     ', tls=true' +
     ', skip-cert-verify=false' +
+    ', sni=' + (node.host || node.server) +
     ', ws=true' +
     ', ws-path=' + (node.path || '/') +
     ', ws-headers=Host:' + (node.host || ''));
@@ -5655,7 +5655,7 @@ function homeBody(context) {
         ['导入 sing-box', 'sing-box://import-remote-profile?url=' + encodeURIComponent(singboxUrl)],
       ]) +
       subRow('Surge', surgeUrl, ['Surge'], '', [['导入 Surge', 'surge:///install-config?url=' + encodeURIComponent(surgeUrl)]]) +
-      subRow('Quantumult X', qxUrl, ['Quantumult X'], '', [['导入 Quantumult X', 'quantumult-x:///update-configuration?remote-resource=' + encodeURIComponent(qxUrl)]]) +
+      subRow('Quantumult X', qxUrl, ['Quantumult X'], '', []) +
       subRow('Loon', loonUrl, ['Loon'], '', [['导入 Loon', 'loon://import?sub=' + encodeURIComponent(loonUrl)]]) +
       subRow('免费代理池', pool, ['Clash for Windows', 'Clash Verge', 'FlClash'], '免费代理池里的服务器由第三方提供：对方能看到你访问的域名与内容，也可能记录、篡改或注入广告。请不要用它登录账号、支付或传输敏感数据。', [clashImport(pool)]) +
     '</section>' +

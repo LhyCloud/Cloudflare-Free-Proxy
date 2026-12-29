@@ -68,7 +68,7 @@
 
 | 位置 | 期望 |
 |---|---|
-| 面板标题 | 版本号 `v1.2.5b`；大标题是 `Cloudflare免费代理`（可用 `PANEL_TITLE` 改） |
+| 面板标题 | 版本号 `v1.2.5c`；大标题是 `Cloudflare免费代理`（可用 `PANEL_TITLE` 改） |
 | 左侧菜单 | 首页 / 节点列表 / 流量统计 / 下载客户端 / 安全设置 / 关于本站，可折叠 |
 | 流量统计 | 默认关闭，页面显示「开启 KV 才能统计」；开启办法见下文「流量统计（KV 开关）」 |
 | 节点列表 | 卡片铺满整行，先显示「测试中」，浏览器拉 `/vless` 后按 Clash 配置顺序显示全部节点（每区 2 槽位，缺失为离线） |
@@ -448,7 +448,7 @@ KV 免费额度：读 10 万 / 天、**写 1,000 / 天**、删 1,000 / 天、lis
 | `POOL_GEO_TTL` | 30 分钟 | 代理 IP 归属地缓存 |
 | `RELAY_PER_REGION` / `RELAY_RACE` / `RELAY_EXPLORE` | `2` / `2` / `0.05` | 中转：每区几条 / 并发几个 / 探索比例 |
 | `RELAY_COOLDOWN` / `RELAY_TTL` / `RELAY_QUALITY_TTL` | 10s→5min 阶梯 / 30 分钟 / 2 小时 | 冷却阶梯 / 列表缓存 / 出口质量缓存 |
-| `PAGE_VERSION` | `v1.2.5b` | 面板版本号 |
+| `PAGE_VERSION` | `v1.2.5c` | 面板版本号 |
 | `WS_BUFFER_LIMIT` / `WS_BUFFER_WAIT_MS` | `2 MB` / `180000` | WebSocket 下行发送队列上限 / 等待队列回落的最长时间（毫秒）；仅 WebSocket 节点生效 |
 | `NGINX_VERSION` | `1.30.8` | 假 nginx 的版本号（在「用户配置」区）；404 / 405 页脚与 `server:` 头共用，改它等于改了这两个页面的字节 |
 
